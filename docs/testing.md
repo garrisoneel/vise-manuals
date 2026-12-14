@@ -40,8 +40,16 @@ this host has no hooks:
 
 ## In game — disposable layer only
 
-Never the layer being played. Use a second managed layer, and note that VISE
-0.5.2+ (ABI 1.6) is required for the hook.
+Never the layer being played. Use a second managed layer. The plugin needs VISE
+with the **`hooks` capability** (SDK ABI 1.6, 0.5.2+). A 0.5.2-packages bundle
+built from the 0.5.2 source has it even though its `vise-bundle.json` `features`
+list only says `packages`; that list is launcher metadata, not the runtime
+capability. The first log line tells you which applies:
+
+```
+vise-manuals: hooked the gearbox update (rva 0x5199c60); starting in automatic
+vise-manuals: this host has no function hooks; nothing to do
+```
 
 ### 1. Dry run first
 

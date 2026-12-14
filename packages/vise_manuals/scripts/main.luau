@@ -209,7 +209,7 @@ vise.on_tick(function(dt)
             manual = not manual
             send_settings()
             if menu then
-                menu.page:set_toggle("manual", manual)
+                pcall(menu.page.set_toggle, menu.page, "manual", manual)
             end
         end
     end
