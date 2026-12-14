@@ -76,7 +76,9 @@ For the player's gearbox only, in manual mode:
    `wanted`, `count`, `reverse`, `first`, ratio table).
 2. `held = clamp(selected_gear, min, max)` — the game's own limits, and therefore
    mission/script gear caps, always win.
-3. Write `+0xdc = held` and `+0xd8 = held`.
+3. `lowest = held`; with `reverse = stock`, if `held == first` and the car has a
+   reverse index below `first`, `lowest = reverse` (preserves brake-to-reverse).
+   Write `+0xdc = lowest` and `+0xd8 = held`.
 4. Call the original update.
 5. Write `+0xdc = min` and `+0xd8 = max` back. Nothing else in the game ever sees
    the changed limits.
@@ -100,17 +102,25 @@ gearbox update, which is what the hook gives us.
 ### Safety: the snapshot must validate first
 
 Before the first write, and again on every update, the snapshot must look like a
-real car gearbox:
+real car gearbox (`vm::plausible`):
 
+- snapshot readable and the ratio pointer at `+0x28` is non-null
+  (`ratios_ok`)
 - `2 <= count <= 24`
 - `0 <= min <= max < count`
-- `0 <= engaged < count` and `0 <= wanted < count`
+- `0 <= engaged < count`
+- `0 <= first < count`
 - `reverse` is `-1`, or `0 <= reverse < count`
-- handling pointer `+0x08` and ratio pointer `+0x28` are non-null and readable
-- `ratio[engaged]` is finite and `0.01 <= abs(ratio) <= 30`
 
-A gearbox that fails this is blacklisted for the session with one log line, so a
-different build can never be written to by guesswork.
+`wanted`, the handling pointer and the ratio values are deliberately not part of
+the write guard: they can be sentinels or zero while the game is between gears
+or starting up. The ratio table is still read inside a guarded call. Reads are
+fault-guarded (`read_gearbox_guarded`); a fault increments the fault counter and
+after **8** read faults the plugin disables itself for the session with a
+`vise-manuals: gearbox read faulted (...)` warning. A snapshot that simply fails
+`plausible` is skipped (pure pass-through) rather than blacklisted. The exact
+vehicle pointer chain adds a `VirtualQuery`-style readability check of the
+gearbox range before the guarded read.
 
 ## Which gearbox is the player's (working exact link)
 
@@ -164,16 +174,41 @@ There is no mod-side over-rev guard: downshifts are always passed to the game's
 own gearbox update and its limiter decides whether the revs are allowed. The
 old `over_rev` setting is kept in the payload for compatibility and ignored.
 
+## B/X masking and the UI gate
+
+While the player is in a vehicle, in manual mode, enabled, not faulted off, and
+no blocking UI is open, the plugin hides B and X (`0x2000` / `0x4000`) from the
+game by OR-ing them into VISE's XInput proxy suppress mask through
+`xinput1_4.dll` exports (`vise_xinput_set_suppress_mask` /
+`vise_xinput_get_suppress_mask`), preserving every other bit already masked.
+When the condition is false it clears only the bits it added. The script reads
+B/X for shifting from the proxy's raw-state export
+(`vise_xinput_get_raw_state`), so masking them from the game does not hide them
+from the mod.
+
+The same `ui_blocked` gate drives both input passthrough and HUD visibility:
+
+```
+ui_blocked = paused(MISC::_GET_PAUSE_STATE_FLAGS)
+             || script ui_open (phone or pause/map state)
+             || VISE host is_menu_open()
+```
+
+When `ui_blocked` is true, B/X are released and the gear card is hidden. The
+script also drops shift actions while its own `ui_open` is true, so a menu press
+does not become a shift when the menu closes.
+
 ## Settings owned by the plugin
 
 | Setting | Default | Effect |
 | :--- | :--- | :--- |
-| `enabled` | true | Off = pass-through |
-| `start_manual` | false | Mode at load |
+| `enabled` | true | Off = pure pass-through |
+| `manual` | false at load | Sentinel `false` = automatic (bypass); `true` = manual (sent by Luau on load and mode changes) |
 | `reverse` | `stock` | `stock` leaves reverse to the game: in 1st the lowest allowed gear stays at the reverse index, so stopping and holding LT reverses as in the base game; `gear` makes R selectable |
-| `over_rev_percent` | 115 | Guard threshold |
-| `dry_run` | false | Identify and report, never write |
-| `over_rev` | 115 | Legacy, ignored (the game's limiter decides) |
+| `dry_run` | false | Identify and report, never write (menu-only, not saved by the script) |
+| `over_rev` | 115 (legacy) | Accepted in the range 100..200 and ignored; the game's limiter decides |
 
-`hud`, `hud_corner` and `pad_shift` are Luau-only settings; they never reach the
-plugin.
+Luau-only settings: `start_manual`, `pad_shift`, `hud`, `hud_corner` and
+`input_debug`. `reverse` and `over_rev` are stored in `vise.storage` and also
+sent to the plugin. `dry_run` is sent as a one-shot settings event when toggled
+in the menu.

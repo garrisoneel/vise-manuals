@@ -9,6 +9,7 @@ packages/vise_manuals/
   scripts/lib/settings.luau
   scripts/lib/controls.luau
   scripts/lib/hud.luau
+  assets/Roboto-Medium.ttf HUD gear font (Apache-2.0, see assets/README.txt)
   plugins/vise-manuals.asi the gearbox hook (build output)
 ```
 
@@ -44,13 +45,19 @@ packages/vise_manuals/
 **Thread rules.** The detour runs on whichever game thread calls the gearbox
 update, outside VISE's fault guard. It therefore:
 
-- touches only the gearbox, `g_original`, and atomics;
+- reads the gearbox only in manual mode, and writes only `+0xdc`/`+0xd8` around
+  the original call (restoring them afterwards); automatic/disabled/faulted
+  states return the original call immediately without touching gearbox state;
+- uses only `g_original`, the plugin's atomics and the guarded gearbox read;
 - never calls a native, never logs, never builds a string;
 - publishes its snapshot through a seqlock (single writer) that the tick reads.
 
-Everything else — native calls (`PLAYER_PED_ID`, `IS_PED_SITTING_IN_ANY_VEHICLE`,
-`IS_PED_ON_FOOT`, `GET_ENTITY_SPEED`), logging, telemetry, the event bus — happens
-in the tick, which VISE runs on the script thread.
+Everything else — native calls (`PLAYER_PED_ID`,
+`IS_PED_SITTING_IN_ANY_VEHICLE`, `IS_PED_ON_FOOT`, `GET_ENTITY_SPEED`,
+`GET_VEHICLE_PED_IS_USING`, `MISC::_GET_PAUSE_STATE_FLAGS`), the exact link
+resolver/getter (`0x004372D0` / RVA `0x5056860`), logging, telemetry, the event
+bus and the `ui_blocked` gate (`paused || ui_open || host.is_menu_open()`) —
+happens in the tick, which VISE runs on the script thread.
 
 **Why a hook and not a native.** `VEHICLE::_SET_VEHICLE_MAXIMUM_AND_MINIMUM_GEAR`
 writes a vehicle ECS component, not the clamp the gearbox update reads, and a
@@ -61,24 +68,32 @@ duration of the update, which the detour gives for free.
 trickery: the reference's clutch wrote the gearbox's drive state after the update
 to cut torque to the wheels, and that is the single riskiest write in the whole
 design. LT stays a brake, reverse is stock by default (`reverse = gear` is the
-opt-in experiment), and nothing but the two clamp fields is ever written.
+opt-in experiment), and nothing but the two clamp fields is ever written to the
+gearbox.
 
 ## The Luau half
 
 - `main.luau` polls VISE's input (`vise.input.pad_*`, which sees `vise-mnk`'s
-  virtual pad for keyboard players), turns taps into events, keeps the settings in
+  virtual pad for keyboard players), prefers raw B/X values from the native
+  proxy bridge while masked, turns taps into events, keeps the settings in
   `vise.storage` and draws the display from telemetry.
+- On a mode change it sends settings; the native side ignores heartbeat repeats,
+  resets selection on the real switch, and waits for a snapshot from the target
+  car's gearbox before applying manual. Changing cars in manual clears the old
+  selection and starts the new car from its lowest forward gear once its own
+  snapshot arrives.
 - The menu page is optional: if VISE's `menu_bridge` shared library is missing,
   the script still works.
 - The HUD runs in `vise.ui.on_hud`, so it never calls a native. It is a compact
-  GTA VI-inspired dark glass card showing only the selected gear number, and it
-  is hidden in automatic and on foot. A separate input-debug strip is off by
-  default and can be enabled in the menu.
-- Changing cars in manual clears the old selection and starts the new car from
-  its lowest forward gear once its gearbox snapshot arrives.
+  GTA VI-inspired dark glass card showing only the selected gear number. It is
+  hidden in automatic, on foot, and whenever the shared UI gate is active
+  (`ui_blocked`: pause/map/phone/VISE menu); the script also hides it on its own
+  `ui_open` tick state. A separate input-debug strip is off by default and can
+  be enabled in the menu.
 - B and X are hidden from the game through VISE's `xinput1_4` proxy exports
-  while manual driving; they are released in pause/phone/map/VISE menus and
-  those menu presses are not turned into shifts.
+  while manual driving; the mod reads raw B/X through
+  `vise_xinput_get_raw_state`. They are released in pause/phone/map/VISE menus
+  and those menu presses are not turned into shifts.
 
 ## Two release shapes
 
@@ -86,13 +101,16 @@ opt-in experiment), and nothing but the two clamp fields is ever written.
 
 | Shape | Layout | Needs |
 | :--- | :--- | :--- |
-| package | `packages/vise_manuals/vise.mod.json` + `scripts/` + `plugins/` | a VISE whose `vise-bundle.json` `features` contains `packages` |
-| flat | `bin/scripts/vise_manuals.luau`, `bin/scripts/lib/vise_manuals/*.luau`, `bin/plugins/vise-manuals.asi` | any VISE 0.5.x |
+| package | `packages/vise_manuals/vise.mod.json` + `scripts/` + `plugins/` + `assets/` | a VISE whose `vise-bundle.json` `features` contains `packages` |
+| flat | `bin/scripts/vise_manuals.luau`, `bin/scripts/lib/vise_manuals/*.luau`, `bin/scripts/assets/vise_manuals/*`, `bin/plugins/vise-manuals.asi` | any VISE 0.5.x |
 
 The flat tree is generated, not maintained: `require("@/x")` is rewritten to
-`require("vise_manuals/x")` and modules move under `scripts/lib/vise_manuals/`,
-which is where VISE's bare `require` looks. `--install <runner>` reads the
-runner's `vise-bundle.json` and copies the matching shape.
+`require("vise_manuals/x")`, modules move under `scripts/lib/vise_manuals/`
+(where VISE's bare `require` looks), `assets/` is copied to
+`scripts/assets/vise_manuals/`, and string paths `"@/assets/..."` are rewritten
+to `"assets/vise_manuals/..."` so `vise.ui.load_font` resolves the font relative
+to the runner's scripts directory. `--install <runner>` reads the runner's
+`vise-bundle.json` and copies the matching shape (including assets).
 
 ## Relationship to Manual-6
 

@@ -39,7 +39,8 @@ pass-through.
   gate is active (pause menu, map, phone, VISE overlay menu). In manual driving
   it is a compact GTA VI-inspired dark glass card showing only the selected
   gear number. Input debugging is still available as a menu toggle, off by
-  default.
+  default. The gear number uses the bundled `Roboto-Medium.ttf` (falls back to
+  the overlay font if unavailable).
 
 ## Exact vehicle → gearbox chain (build 1.0.2.1)
 
@@ -124,7 +125,9 @@ gear at the redline. The signature above fixes that; `CT` in telemetry is now
 
 ## Still open / next
 
-- In-game re-test of automatic shifting for the player and traffic after the
-  ABI signature fix.
+- Confirm automatic shifting (player and traffic) in game after the 1.0.0 ABI
+  signature fix; manual and the exact link are the verified parts.
 - Reverse-as-a-gear (`reverse = gear`) is still experimental.
 - Adding more gear info to the HUD later if wanted.
+- Luau test suites exist in `tests/luau/` but need the standalone `luau` CLI
+  (not installed on the build machine at 1.0.0).
