@@ -50,7 +50,8 @@ if (-not $BuildDir) {
 }
 
 cmake -S (Join-Path $repo "native") -B $BuildDir -G Ninja `
-    -DCMAKE_BUILD_TYPE=$Config -DVISE_SDK_INCLUDE_DIR="$ViseSdk"
+    -DCMAKE_BUILD_TYPE=$Config -DVISE_SDK_INCLUDE_DIR="$ViseSdk" `
+    -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
 if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
 
 cmake --build $BuildDir
