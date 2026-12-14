@@ -2,11 +2,13 @@
 // gear selection, the over-rev guard, the player-gearbox identification and the
 // tiny JSON reader. No game, no VISE, no Windows.
 
+#include "../src/gearbox_read.hpp"
 #include "../src/json_lite.hpp"
 #include "../src/manual_logic.hpp"
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string_view>
 
 namespace {
@@ -443,6 +445,99 @@ void test_identity()
     }
 }
 
+struct FakeGearbox {
+    alignas(8) std::uint8_t bytes[0x100] = {};
+    float ratios[8] = {-3.2f, 3.6f, 2.4f, 1.75f, 1.35f, 1.10f, 0.92f, 0.0f};
+
+    FakeGearbox()
+    {
+        std::uintptr_t handling = 0x1000;
+        std::uintptr_t table = reinterpret_cast<std::uintptr_t>(ratios);
+        std::memcpy(bytes + vm::GearboxLayout::handling, &handling, sizeof handling);
+        std::memcpy(bytes + vm::GearboxLayout::ratios, &table, sizeof table);
+        set(vm::GearboxLayout::engaged, 2);
+        set(vm::GearboxLayout::wanted, 2);
+        set(vm::GearboxLayout::count, 7);
+        set(vm::GearboxLayout::min_gear, 0);
+        set(vm::GearboxLayout::max_gear, 6);
+        set(vm::GearboxLayout::limiter, 6);
+        set(vm::GearboxLayout::reverse, 0);
+        set(vm::GearboxLayout::first, 1);
+    }
+
+    void set(std::uintptr_t offset, int value)
+    {
+        std::memcpy(bytes + offset, &value, sizeof value);
+    }
+    int get(std::uintptr_t offset) const
+    {
+        int value = 0;
+        std::memcpy(&value, bytes + offset, sizeof value);
+        return value;
+    }
+};
+
+void test_gearbox_memory()
+{
+    TEST("gearbox: the snapshot reads the documented layout");
+    {
+        FakeGearbox box;
+        const vm::Snapshot s = vm::read_snapshot(box.bytes, 300.0f, 628.3f);
+        CHECK(vm::plausible(s));
+        CHECK(s.count == 7);
+        CHECK(s.min_gear == 0);
+        CHECK(s.max_gear == 6);
+        CHECK(s.engaged == 2);
+        CHECK(s.wanted == 2);
+        CHECK(s.reverse == 0);
+        CHECK(s.first == 1);
+        NEAR(s.ratio_engaged, 2.4f, 0.0001f);
+        NEAR(s.engine_speed, 300.0f, 0.0001f);
+    }
+
+    TEST("gearbox: a null pointer is not a gearbox");
+    {
+        const vm::Snapshot s = vm::read_snapshot(nullptr, 0.0f, 0.0f);
+        CHECK(!s.readable);
+        CHECK(!vm::plausible(s));
+    }
+
+    TEST("gearbox: holding a gear writes both limits and only them");
+    {
+        FakeGearbox box;
+        const vm::Snapshot s = vm::read_snapshot(box.bytes, 300.0f, 628.3f);
+        CHECK(vm::plausible(s));
+
+        std::uint8_t before[sizeof box.bytes];
+        std::memcpy(before, box.bytes, sizeof before);
+
+        const vm::SavedRange saved = vm::hold_gear(box.bytes, 4);
+        CHECK(box.get(vm::GearboxLayout::min_gear) == 4);
+        CHECK(box.get(vm::GearboxLayout::max_gear) == 4);
+        CHECK(saved.min_gear == 0);
+        CHECK(saved.max_gear == 6);
+
+        vm::release_gear(box.bytes, saved);
+        CHECK(std::memcmp(before, box.bytes, sizeof before) == 0);
+    }
+
+    TEST("gearbox: what the game's own update would see is the held gear");
+    {
+        FakeGearbox box;
+        const vm::SavedRange saved = vm::hold_gear(box.bytes, 5);
+
+        // A stand-in for the update's own clamp.
+        const int wanted = 1;
+        const int lo = box.get(vm::GearboxLayout::min_gear);
+        const int hi = box.get(vm::GearboxLayout::max_gear);
+        CHECK(vm::clamp_gear(wanted, lo, hi) == 5);
+
+        vm::release_gear(box.bytes, saved);
+        CHECK(vm::clamp_gear(wanted, box.get(vm::GearboxLayout::min_gear),
+                             box.get(vm::GearboxLayout::max_gear)) == 1);
+    }
+}
+
 void test_json()
 {
     using namespace vm::jsonlite;
@@ -515,6 +610,7 @@ int main()
     test_over_rev();
     test_selector();
     test_identity();
+    test_gearbox_memory();
     test_json();
 
     std::printf("%d checks, %d failed\n", g_checks, g_failures);

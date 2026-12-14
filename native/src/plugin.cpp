@@ -15,6 +15,7 @@
 #include <vise.hpp>
 
 #include "gearbox.hpp"
+#include "gearbox_read.hpp"
 #include "json_lite.hpp"
 #include "manual_logic.hpp"
 
@@ -137,38 +138,6 @@ bool read_snapshot(vm::Snapshot &out) noexcept
     return false;
 }
 
-vm::Snapshot read_gearbox(const void *gearbox, float engine_speed, float top) noexcept
-{
-    vm::Snapshot snapshot;
-    snapshot.engine_speed = engine_speed;
-    snapshot.top = top;
-    snapshot.readable = gearbox != nullptr;
-    if (!snapshot.readable)
-        return snapshot;
-
-    snapshot.handling_ok = vm::load_ptr(gearbox, vm::GearboxLayout::handling) != 0;
-    const std::uintptr_t ratios = vm::load_ptr(gearbox, vm::GearboxLayout::ratios);
-    snapshot.ratios_ok = ratios != 0;
-
-    snapshot.count = vm::load_i32(gearbox, vm::GearboxLayout::count);
-    snapshot.min_gear = vm::load_i32(gearbox, vm::GearboxLayout::min_gear);
-    snapshot.max_gear = vm::load_i32(gearbox, vm::GearboxLayout::max_gear);
-    snapshot.engaged = vm::load_i32(gearbox, vm::GearboxLayout::engaged);
-    snapshot.wanted = vm::load_i32(gearbox, vm::GearboxLayout::wanted);
-    snapshot.limiter = vm::load_i32(gearbox, vm::GearboxLayout::limiter);
-    snapshot.reverse = vm::load_i32(gearbox, vm::GearboxLayout::reverse);
-    snapshot.first = vm::load_i32(gearbox, vm::GearboxLayout::first);
-
-    if (snapshot.ratios_ok && snapshot.count >= 2 && snapshot.count <= vm::kMaxGears) {
-        for (int i = 0; i < snapshot.count; ++i)
-            snapshot.ratios[i] = vm::load_ratio(reinterpret_cast<const void *>(ratios), i);
-    }
-    if (snapshot.engaged >= 0 && snapshot.engaged < vm::kMaxGears)
-        snapshot.ratio_engaged = snapshot.ratios[snapshot.engaged];
-
-    return snapshot;
-}
-
 // ---------------------------------------------------------------------------
 // The detour. Game thread. Atomics and the gearbox only.
 // ---------------------------------------------------------------------------
@@ -181,7 +150,7 @@ float on_gearbox_update(void *gearbox, float unused, float throttle, float idle,
     if (g_original == nullptr)
         return 0.0f;
 
-    const vm::Snapshot snapshot = read_gearbox(gearbox, engine_speed, top);
+    const vm::Snapshot snapshot = vm::read_snapshot(gearbox, engine_speed, top);
     const std::uint64_t tick = shared.tick.load(std::memory_order_relaxed);
     const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(gearbox);
     const bool is_candidate = shared.candidate.load(std::memory_order_relaxed) == address;
@@ -215,13 +184,9 @@ float on_gearbox_update(void *gearbox, float unused, float throttle, float idle,
     if (held < 0)
         return g_original(gearbox, unused, throttle, idle, top, engine_speed);
 
-    const int saved_min = snapshot.min_gear;
-    const int saved_max = snapshot.max_gear;
-    vm::store_i32(gearbox, vm::GearboxLayout::min_gear, held);
-    vm::store_i32(gearbox, vm::GearboxLayout::max_gear, held);
+    const vm::SavedRange saved = vm::hold_gear(gearbox, held);
     const float result = g_original(gearbox, unused, throttle, idle, top, engine_speed);
-    vm::store_i32(gearbox, vm::GearboxLayout::min_gear, saved_min);
-    vm::store_i32(gearbox, vm::GearboxLayout::max_gear, saved_max);
+    vm::release_gear(gearbox, saved);
     shared.writes.fetch_add(1u, std::memory_order_relaxed);
     return result;
 }
