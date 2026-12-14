@@ -66,9 +66,15 @@ if(NOT VISE_MANUALS_LOGIC_ONLY)
             PREFIX ""
             OUTPUT_NAME "vise-manuals"
             SUFFIX "${_plugin_suffix}"
+            # `$<0:>` stops multi-config generators (Visual Studio) from adding a
+            # Release/ subfolder, so the package always has one path.
             LIBRARY_OUTPUT_DIRECTORY
-                "${CMAKE_CURRENT_SOURCE_DIR}/../packages/vise_manuals/plugins"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../packages/vise_manuals/plugins/$<0:>"
             RUNTIME_OUTPUT_DIRECTORY
-                "${CMAKE_CURRENT_SOURCE_DIR}/../packages/vise_manuals/plugins")
+                "${CMAKE_CURRENT_SOURCE_DIR}/../packages/vise_manuals/plugins/$<0:>")
+
+        if(MSVC)
+            target_compile_definitions(vise_manuals PRIVATE _CRT_SECURE_NO_WARNINGS)
+        endif()
     endif()
 endif()
