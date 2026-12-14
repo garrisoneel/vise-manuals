@@ -1,7 +1,8 @@
 param(
     [string]$ViseSdk = "",
     [string]$BuildDir = "",
-    [string]$Config = "Release"
+    [string]$Config = "Release",
+    [string]$Generator = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -49,12 +50,24 @@ if (-not $BuildDir) {
     $BuildDir = Join-Path $repo "native\build"
 }
 
-cmake -S (Join-Path $repo "native") -B $BuildDir -G Ninja `
-    -DCMAKE_BUILD_TYPE=$Config -DVISE_SDK_INCLUDE_DIR="$ViseSdk" `
-    -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
-if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
+# A cache from another generator is worse than a cold build.
+if (Test-Path $BuildDir) {
+    Remove-Item -Recurse -Force $BuildDir
+}
 
-cmake --build $BuildDir
+if ($Generator) {
+    cmake -S (Join-Path $repo "native") -B $BuildDir -G $Generator `
+        -DCMAKE_BUILD_TYPE=$Config -DVISE_SDK_INCLUDE_DIR="$ViseSdk"
+    if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
+    cmake --build $BuildDir
+} else {
+    # The default Visual Studio generator; no Ninja (its MSVC rule file does not
+    # parse with Ninja on this toolchain).
+    cmake -S (Join-Path $repo "native") -B $BuildDir -A x64 `
+        -DVISE_SDK_INCLUDE_DIR="$ViseSdk"
+    if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
+    cmake --build $BuildDir --config $Config
+}
 if ($LASTEXITCODE -ne 0) { throw "build failed" }
 
 $asi = Join-Path $repo "packages\vise_manuals\plugins\vise-manuals.asi"
