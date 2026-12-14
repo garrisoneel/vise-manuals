@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2
+
+- The gearbox read is guarded: a build whose layout does not match, or a fault
+  while reading, turns the mod off for the session instead of taking the game
+  down from a physics thread. One warning in `vise.log` says so.
+
 ## 0.1.1
 
 - A menu toggle that is not bound (an older VISE menu bridge) can no longer stop

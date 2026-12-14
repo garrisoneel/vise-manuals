@@ -27,6 +27,10 @@
 #include <cstring>
 #include <string_view>
 
+#if defined(_MSC_VER)
+#include <excpt.h>
+#endif
+
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -88,6 +92,8 @@ struct Shared {
     // Diagnostics.
     std::atomic<std::uint64_t> calls{0};
     std::atomic<std::uint64_t> writes{0};
+    std::atomic<std::uint32_t> faults{0};
+    std::atomic<bool> faulted_off{false};
     std::atomic<bool> invalid_snapshot{false};
 
     // Tick-thread only.
@@ -97,6 +103,7 @@ struct Shared {
     double since_log = 0.0;
     bool last_in_vehicle = false;
     vm::ShiftOutcome refusal = vm::ShiftOutcome::None;
+    std::uint32_t last_faults = 0;
     double refusal_age = 1.0;
 
 };
@@ -141,6 +148,29 @@ bool read_snapshot(vm::Snapshot &out) noexcept
 // ---------------------------------------------------------------------------
 // The detour. Game thread. Atomics and the gearbox only.
 // ---------------------------------------------------------------------------
+// A gearbox pointer comes from the game and should be valid, but a wrong offset
+// on a build that happens to share the prologue must not take the game down from
+// a physics thread. The first reads are guarded; a fault disables the mod.
+bool read_gearbox_guarded(const void *gearbox, float engine_speed, float top,
+                          vm::Snapshot &out) noexcept
+{
+#if defined(_MSC_VER)
+    __try {
+        out = vm::read_snapshot(gearbox, engine_speed, top);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_shared.faults.fetch_add(1u, std::memory_order_relaxed);
+        if (g_shared.faults.load(std::memory_order_relaxed) >= 8u)
+            g_shared.faulted_off.store(true, std::memory_order_relaxed);
+        out = vm::Snapshot{};
+        return false;
+    }
+    return true;
+#else
+    out = vm::read_snapshot(gearbox, engine_speed, top);
+    return true;
+#endif
+}
+
 float on_gearbox_update(void *gearbox, float unused, float throttle, float idle,
                         float top, float engine_speed)
 {
@@ -150,7 +180,9 @@ float on_gearbox_update(void *gearbox, float unused, float throttle, float idle,
     if (g_original == nullptr)
         return 0.0f;
 
-    const vm::Snapshot snapshot = vm::read_snapshot(gearbox, engine_speed, top);
+    vm::Snapshot snapshot;
+    if (!read_gearbox_guarded(gearbox, engine_speed, top, snapshot))
+        return g_original(gearbox, unused, throttle, idle, top, engine_speed);
     const std::uint64_t tick = shared.tick.load(std::memory_order_relaxed);
     const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(gearbox);
     const bool is_candidate = shared.candidate.load(std::memory_order_relaxed) == address;
@@ -173,7 +205,8 @@ float on_gearbox_update(void *gearbox, float unused, float throttle, float idle,
     }
 
     int held = vm::kNoGear;
-    if (mine && shared.enabled.load(std::memory_order_relaxed) &&
+    if (mine && !shared.faulted_off.load(std::memory_order_relaxed) &&
+        shared.enabled.load(std::memory_order_relaxed) &&
         !shared.dry_run.load(std::memory_order_relaxed) && vm::plausible(snapshot) &&
         shared.mode.load(std::memory_order_relaxed) == static_cast<int>(vm::Mode::Manual)) {
         const int selected = shared.selected.load(std::memory_order_relaxed);
@@ -418,6 +451,17 @@ void VISE_CALL on_tick(void *, double dt_seconds)
     if (shared.since_telemetry >= kTelemetryInterval) {
         shared.since_telemetry = 0.0;
         emit_telemetry(snapshot, valid, shared.refusal);
+    }
+
+    const std::uint32_t faults = shared.faults.load(std::memory_order_relaxed);
+    if (faults != shared.last_faults) {
+        shared.last_faults = faults;
+        char line[192];
+        std::snprintf(line, sizeof line,
+                      "vise-manuals: gearbox read faulted (%u); %s", faults,
+                      shared.faulted_off.load() ? "the mod is off for this session"
+                                                : "still trying");
+        g_host.log(VISE_LOG_WARN, line);
     }
 
     if (g_logging) {
