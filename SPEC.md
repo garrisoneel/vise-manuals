@@ -84,36 +84,51 @@ For the player's gearbox only, in manual mode:
    the changed limits.
 
 In automatic mode, when the mod is disabled or faulted off, **or while the phone
-is open / a call is active**, the detour returns the original update immediately
-without reading or writing any gearbox state. On foot, in a gearless vehicle, or
-when the snapshot does not validate, steps 3–5 are skipped and the mod is a pure
-pass-through. Clamping is also gated by `manual_ready`, an atomic armed by the
-tick only when a current manual selection is initialised and safe; transitions
-(mode switches, car changes, phone ending, re-identify) disarm it first so a
-physics thread can never hold a stale gear.
+is open / a call is active / a weapon is out**, the detour returns the original
+update immediately without reading or writing any gearbox state. In manual mode
+with an exact link, every non-player gearbox (traffic) returns immediately
+before any snapshot read; on foot with no exact link the detour also returns
+before reading. Only the player's gearbox (or the in-vehicle fallback finder)
+reads a snapshot. On foot, in a gearless vehicle, or when the snapshot does not
+validate, steps 3–5 are skipped and the mod is a pure pass-through. Clamping is
+also gated by `manual_ready`, an atomic armed by the tick only when a current
+manual selection is initialised and safe; transitions (mode switches, car
+changes, phone/weapon ending, re-identify) disarm it first so a physics thread
+can never hold a stale gear.
 
 When the player changes cars while in manual, the old selection is cleared and
 the new car starts from its lowest forward gear (normally 1st; mission/script
 gear caps still win), after a fresh snapshot from the new car's gearbox arrives.
 
-### Phone / calls: temporary automatic, resume in current gear
+### Phone / calls and weapon out: temporary automatic, resume in current gear
 
-The Luau script watches `vise.gameui.phone.is_open()` and
-`vise.gameui.phone.call_state().is_on_call`. When either is true it sends
-`phone_active: true` (and `ui_open: true`) to the plugin:
+The Luau script watches two independent temporary-auto conditions:
 
-- `ui_blocked` becomes true: the HUD hides, B/X are released so menu/call
+- **Phone/call:** `vise.gameui.phone.is_open()` or
+  `vise.gameui.phone.call_state().is_on_call` → sends `phone_active: true`.
+- **Weapon out (gunfight detector):** `WEAPON::IS_PED_ARMED(ped, 6)` on the
+  player's ped (`PLAYER::PLAYER_PED_ID`) → sends `weapon_out: true`. Flag 6
+  covers guns/explosives (bits 2 and 4); melee weapons are excluded, and the
+  weapon is checked only for being out/equipped, not merely carried. This
+  releases X so reloading works and falls back to automatic while a gun is out.
+
+Either condition sends `ui_open: true` as well (so script-side input/shift
+tracking blocks and the HUD hides):
+
+- `ui_blocked` becomes true: the HUD hides, B/X are released so menu/call/action
   buttons work, and shifts are ignored.
-- the detour sees `phone_active` and bypasses completely, so the stock automatic
-  transmission drives the car during the call (shifting and kickdown work).
+- the detour sees `phone_active`/`weapon_out` and bypasses completely, so the
+  stock automatic transmission drives the car during the call or gunfight
+  (shifting and kickdown work).
 
-When the phone/call ends, the script sends `phone_active: false`. The native
-side disarms `manual_ready` before releasing the phone gate, clears the old
-selection, and waits for a snapshot published *after* that moment (sequence
-number comparison against `manual_init_seq`). It then adopts the car's current
-engaged gear (`adopt_if_needed` / `manual_start_gear`), so manual resumes in the
-gear the car is actually in — 1st at a stoplight or 6th on the highway — rather
-than the pre-call gear. If the car was changed while on the phone, that car's
+When the phone/call ends or the weapon is lowered, the script sends
+`phone_active: false` / `weapon_out: false`. The native side disarms
+`manual_ready` before releasing the gate, clears the old selection, and waits
+for a snapshot published *after* that moment (sequence number comparison
+against `manual_init_seq`). It then adopts the car's current engaged gear
+(`adopt_if_needed` / `manual_start_gear`), so manual resumes in the gear the car
+is actually in — 1st at a stoplight or 6th on the highway — rather than the
+pre-hold gear. If the car was changed while temporarily automatic, that car's
 force-first rule still wins.
 
 ### Why a hook and not the native
@@ -188,18 +203,42 @@ the reverse index.
 - Reverse is exclusively the game's own path: while the held forward gear is
   `first`, `+0xdc` stays at the reverse index (when one exists below `first`), so
   stopping in 1st and holding LT backs up exactly as in the base game.
-- **Complete-stop roll to 1st:** `vm::StopTracker` (thresholds
-  `kStopSpeedMps = 0.05 m/s`, `kMovingSpeedMps = 0.25 m/s`) watches player speed.
-  Only after the car has been moving (> 0.25 m/s) and then crosses to a complete
-  stop (<= 0.05 m/s) does the tick roll the selection to `lowest_forward` when
-  the selected gear is higher. The tracker then disarms until the car moves
-  again, so manually shifting up while stopped is not fought. This happens only
-  in a vehicle, in manual, not on the phone, not awaiting a fresh snapshot, and
-  with a valid snapshot. Since the car is now in 1st, holding LT immediately
-  enters reverse through the stock path.
+- **Near-stop roll to 1st (braking only):** there is no separate RPM/idle
+  stall auto-downshift; the roll is the only automatic low-speed downshift.
+  `vm::StopTracker` watches player speed with tunable thresholds (defaults
+  `roll_speed_mph = 0.5` / `0.22352 m/s` and `moving_speed_mph = 1.0` /
+  `0.44704 m/s`; the plugin clamps the moving threshold to at least
+  roll + 0.05 m/s). Holding 2nd/3rd in manual keeps the engine coupled at low
+  speed and in most cars prevents reaching an exact 0 m/s stop, so the trigger
+  is near-stop speed while braking: only after the car has been moving (above
+  the re-arm speed) and then slows to at/below the roll speed **while the
+  brake condition holds** does the tick roll the selection to `lowest_forward`
+  when the selected gear is higher. The brake condition is
+  `vm::braking_for_roll`: live pad input known, `brake > brake_threshold`
+  (default `75%` LT), and `throttle <= brake_throttle_max` (default `25%` RT);
+  setting the brake threshold to 100% disables the roll (LT can never exceed
+  1.0). Slowing to a crawl without braking leaves the tracker armed, so pressing
+  the brake at a crawl still rolls to 1st. The tracker then disarms until the
+  car moves above the re-arm speed again, so manually shifting up while stopped
+  or creeping is not fought. This happens only in a vehicle, in manual, not in
+  temporary auto (phone/call/weapon out), not awaiting a fresh snapshot, and
+  with a valid snapshot. Now in 1st, the car reaches an actual stop and holding
+  LT enters reverse through the stock path.
 - Manual entry adopts the car's current forward gear (or first if the box is in
-  reverse); changing cars resets to the lowest forward gear; returning from a
-  phone call adopts the current gear from the automatic box.
+  reverse); changing cars resets to the lowest forward gear; returning from
+  temporary auto (phone/call/weapon lowered) adopts the current gear from the
+  automatic box.
+- **One-gear vehicles are automatic.** `vm::has_single_forward_gear(s)` is true
+  when the snapshot is readable, has a valid ratio pointer, `1 <= count <= 24`,
+  a valid `first` index and valid reverse index, and `count - first <= 1`
+  (for example reverse 0 + forward 1 = count 2, or a no-reverse layout with
+  count 1, first 0). The exact link accepts such a gearbox so the tick can
+  recognise the player's one-gear car, but the detour never clamps it
+  (`!has_single_forward_gear` in the write condition), the tick ignores shifts,
+  sets `manual_ready = false`, releases the B/X mask, skips stop roll-to-first,
+  and hides the HUD via `single_gear` in telemetry. The stock transmission drives
+  it; switching back to a multi-gear car resumes normal manual (with the usual
+  car-change reset to first).
 
 There is no mod-side over-rev guard: downshifts are always passed to the game's
 own gearbox update and its limiter decides whether the revs are allowed. The
@@ -221,15 +260,50 @@ The same `ui_blocked` gate drives both input passthrough and HUD visibility:
 
 ```
 ui_blocked = paused(MISC::_GET_PAUSE_STATE_FLAGS)
-             || script ui_open (phone/call or pause/map state)
+             || script ui_open (phone/call, weapon out, LB/D-pad prompt hold or pause/map state)
              || phone_active (phone open or call active)
+             || weapon_out (non-melee weapon out)
              || VISE host is_menu_open()
+             || shop_menu_open (visible HUD screen ShopMenu)
 ```
 
-When `ui_blocked` is true, B/X are released and the gear card is hidden. The
-script also drops shift actions while its own `ui_open` is true, so a menu or
-call press does not become a shift when it closes. `phone_active` additionally
-bypasses manual clamping (see above).
+`shop_menu_open` is read from the game's HUD screen table on the script tick
+only while in a vehicle (build 1.0.2.1, direct reads inside the SEH guard — no
+per-pointer `VirtualQuery` calls, no game calls):
+
+1. `manager = *(void**)(image_base + 0x0999ABD8)`
+2. `entries = *(void**)(manager + 0x20)`, `count = *(uint16_t*)(manager + 0x28)`
+   — a JOAAT-sorted array of 16-byte entries `{ u32 hash; u32 pad; void*
+   component }`.
+3. Binary-search for `ShopMenu = 0x4CE02008` and take the entry's component.
+4. Visibility matches the game's screen check (`0x052295A0` through the screen's
+   state getter): `vtable+0x28 == image_base + 0x04DF8430`, `u8 [component+0x3A]
+   == 2`, `u16 [component+0x38] == 0`, and `vis = u32 [component+0x34]` satisfies
+   `(vis & 2) || !(vis & 1)`.
+
+`ShopMenu` covers Pay 'n' Spray, auto shop and mod shop menus. When `ui_blocked`
+is true, B/X are released and the gear card is hidden. The script also drops
+shift actions while its own `ui_open` is true and treats telemetry `ui_blocked`
+(which includes VISE overlay and shop screens) as input-blocking, cancelling
+pending taps (`Controls:cancel`) and dropping raw B/X edges rather than echoing
+it back into `ui_open` (which would keep the gate stuck on). Thus a menu or call
+press does not become a shift when it closes. `phone_active` and `weapon_out`
+additionally bypass manual clamping (see above). B/X are only masked while
+`manual_ready` is armed; one-gear cars, mode/car/phone/weapon transitions and
+auto keep them released. Telemetry reports `single_gear: true` so the Luau HUD
+stays hidden for one-gear vehicles.
+
+On the Luau side, holding **LB** or **any D-pad direction** opens the game's
+prompt/wheel rows and option screens, which sit in the bottom corner and use
+B/X. The script sets `prompt_held` (used by the HUD callback to hide the gear
+card immediately, and kept true for `PROMPT_HOLD_LINGER = 0.5 s` after release
+so the card waits for the game's prompt animations to finish) and folds the
+prompt into `ui_open` so the native side releases the B/X mask via `ui_blocked`,
+while script-side `block_input` drops raw edges and cancels pending taps
+(`Controls:cancel`); closing the prompt does not cause a shift. The input gate
+itself still releases with the button (no linger). With `pad_shift = dpad`, a
+D-pad direction must be held past `DPAD_PROMPT_HOLD = 0.25 s` before it blocks,
+so quick D-pad taps still shift.
 
 ## Settings owned by the plugin
 
@@ -239,11 +313,22 @@ bypasses manual clamping (see above).
 | `manual` | false at load | `false` = automatic (bypass); `true` = manual (sent by Luau on load and mode changes) |
 | `dry_run` | false | Identify and report, never write (menu-only, not saved by the script) |
 | `over_rev` | 115 (legacy) | Accepted in the range 100..200 and ignored; the game's limiter decides |
+| `roll_speed_mps` | 0.22352 (0.5 mph) | Near-stop roll speed; plugin clamps 0.1..15.0 m/s |
+| `moving_speed_mps` | 0.44704 (1.0 mph) | Re-arm speed; plugin clamps 0.2..25.0 m/s and enforces > roll + 0.05 |
+| `brake_threshold_percent` | 75 | Minimum LT for the near-stop roll; plugin clamps 0..100 → 0..1 (100 = disabled) |
+| `brake_throttle_percent` | 25 | Max RT for the near-stop roll; plugin clamps 0..100 → 0..1 |
 
 The old `reverse` setting has been removed; a `reverse` key in old settings or
-payloads is ignored. There is no selectable R gear.
+payloads is ignored. There is no selectable R gear. The `stall_idle_percent`
+key from the removed stall-downshift experiment is likewise ignored.
 
-Luau-only settings: `start_manual`, `pad_shift`, `hud`, `hud_corner` and
-`input_debug`. `over_rev` is still stored in `vise.storage` and sent to the
-plugin for compatibility. `dry_run` is sent as a one-shot settings event when
-toggled in the menu.
+Luau saved settings (`vise_manuals.json`): `start_manual`, `pad_shift`, `hud`,
+`hud_corner`, `input_debug`, and the four near-stop tunables stored in
+user-facing units: `roll_speed_mph` (default 0.5, 0.5..15.0),
+`moving_speed_mph` (default 1.0, 1.0..30.0, kept >= roll + 0.5),
+`brake_threshold_percent` (default 75, 0..100) and `brake_throttle_percent`
+(default 25, 0..100). `Settings.to_native` converts mph to m/s for the payload;
+the VISE menu exposes each tunable as a cycling action stepping through presets
+(`Near-stop roll`, `Re-arm above`, `Roll brake`, `Roll max throttle`). `over_rev`
+is still stored in `vise.storage` and sent to the plugin for compatibility.
+`dry_run` is sent as a one-shot settings event when toggled in the menu.

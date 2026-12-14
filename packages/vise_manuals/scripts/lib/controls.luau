@@ -31,6 +31,16 @@ local function empty_input()
     return {}
 end
 
+-- Drop any held/pending tap state without reporting a shift (used when a menu,
+-- phone or shop takes the pad).
+function Controls:cancel()
+    self.b_down = false
+    self.x_down = false
+    self.b_used = false
+    self.x_used = false
+    self.combo_done = false
+end
+
 function Controls:update(now, input)
     input = input or empty_input()
     local actions = {}

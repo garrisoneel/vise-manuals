@@ -32,13 +32,21 @@ inline constexpr float kLimiterShare = 0.95f;
 // Seconds of physics steps after which a gearbox we stopped seeing is forgotten.
 inline constexpr int kStaleTicks = 90;
 
-// Coming to a complete stop in manual rolls the selection back to the lowest
-// forward gear, so the game's own brake-to-reverse path (LT in 1st) works.
-// Hysteresis: a car must have been moving above kMovingSpeedMps before crossing
-// kStopSpeedMps to trigger the roll-to-first, so shifting up at a standstill is
-// not fought.
-inline constexpr float kStopSpeedMps = 0.05f;
-inline constexpr float kMovingSpeedMps = 0.25f;
+// Holding 2nd/3rd in manual keeps the engine coupled at low speed and in most
+// cars prevents reaching an exact 0 m/s stop. Once a car that has been moving
+// above kMovingSpeedMps slows to <= kRollToFirstSpeedMps while the driver is
+// braking (LT held without meaningful throttle), roll the selection back to the
+// lowest forward gear; 1st then handles the actual stop and the game's own
+// brake-to-reverse path (LT in 1st). The hysteresis also stops the roll from
+// fighting an upshift while stationary/creeping.
+inline constexpr float kRollToFirstSpeedMps = 0.22352f; // 0.5 mph (default)
+inline constexpr float kMovingSpeedMps = 0.44704f;      // 1.0 mph (default)
+
+// Near-stop roll brake gate: the driver must be on the brake (LT) without
+// meaningful throttle (RT), so coasting or accelerating at low speed never
+// drops the selection to 1st.
+inline constexpr float kBrakeThreshold = 0.75f;     // LT fraction (default)
+inline constexpr float kBrakeThrottleMax = 0.25f;   // RT fraction (default)
 
 inline constexpr float kRadToRpm = 9.549296585513721f;
 
@@ -92,6 +100,24 @@ inline bool plausible(const Snapshot &s) noexcept
     if (s.reverse != kNoGear && !s.is_valid_gear(s.reverse))
         return false;
     return true;
+}
+
+// A car with only one forward gear (count - first <= 1) has nothing to shift:
+// treat it as stock automatic (no clamp, no B/X capture, HUD hidden). This is
+// intentionally looser than plausible() so a one-gear layout (even count == 1
+// with no reverse) can still be recognised as the player's gearbox for that
+// decision, even though it is never written to.
+inline bool has_single_forward_gear(const Snapshot &s) noexcept
+{
+    if (!s.readable || !s.ratios_ok)
+        return false;
+    if (s.count < 1 || s.count > kMaxGears)
+        return false;
+    if (s.first < 0 || s.first >= s.count)
+        return false;
+    if (s.reverse != kNoGear && !s.is_valid_gear(s.reverse))
+        return false;
+    return s.count - s.first <= 1;
 }
 
 // Lowest forward gear: reverse + 1 when there is a reverse, else the lowest
@@ -283,21 +309,37 @@ class Selector {
     int selected_ = kNoGear;
 };
 
-// Edge detector for "a moving car has come to a complete stop". update() returns
-// true only on the tick where the car crosses from moving (> kMovingSpeedMps)
-// to stopped (<= kStopSpeedMps), then re-arms once it moves again.
+// The near-stop roll's brake condition: LT held past the threshold while RT is
+// at or below the throttle limit. Requires live pad input (`inputs_known`) so a
+// stale brake value is never used.
+inline bool braking_for_roll(float brake, bool inputs_known, float throttle,
+                             float brake_threshold = kBrakeThreshold,
+                             float throttle_max = kBrakeThrottleMax) noexcept
+{
+    return inputs_known && brake > brake_threshold && throttle <= throttle_max;
+}
+
+// Edge detector for "a moving car is back at near-stop speed while braking".
+// update() returns true only on the tick where a car that has been moving
+// (> kMovingSpeedMps) is at/below kRollToFirstSpeedMps with `braking` true,
+// then re-arms once it moves again. Slowing below the roll speed without
+// braking leaves the tracker armed, so pressing the brake at a crawl rolls to
+// 1st too.
 struct StopTracker {
     bool moving = false;
 
-    bool update(float speed_mps) noexcept
+    bool update(float speed_mps, float roll_speed_mps = kRollToFirstSpeedMps,
+                float moving_speed_mps = kMovingSpeedMps, bool braking = true) noexcept
     {
         if (!(speed_mps == speed_mps)) // NaN: no state change
             return false;
-        if (speed_mps > kMovingSpeedMps) {
+        if (!(rolling_speed_valid(roll_speed_mps, moving_speed_mps)))
+            return false;
+        if (speed_mps > moving_speed_mps) {
             moving = true;
             return false;
         }
-        if (speed_mps <= kStopSpeedMps) {
+        if (speed_mps <= roll_speed_mps && braking) {
             if (moving) {
                 moving = false;
                 return true;
@@ -307,6 +349,12 @@ struct StopTracker {
     }
 
     void reset() noexcept { moving = false; }
+
+  private:
+    static bool rolling_speed_valid(float roll, float moving) noexcept
+    {
+        return roll > 0.0f && moving > roll;
+    }
 };
 
 // ---------------------------------------------------------------------------

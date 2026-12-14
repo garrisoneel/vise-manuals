@@ -25,6 +25,10 @@ local input_debug = {
     events = false,
     ui_open = false,
     phone_active = false,
+    weapon_out = false,
+    prompt_held = false,
+    native_blocked = false,
+    block_input = false,
     pad_shift = settings.pad_shift,
     b_down = false,
     x_down = false,
@@ -36,12 +40,21 @@ local input_debug = {
     dpad_down_flash = 0,
     mode_flash = 0,
     rt = 0.0,
+    lt = 0.0,
     last = "",
     last_age = 0,
 }
+local DPAD_PROMPT_HOLD = 0.25
+local PROMPT_HOLD_LINGER = 0.5
 local clock = 0.0
+local dpad_hold = 0.0
+local prompt_linger = 0.0
 local sync_accum = 0.0
 local resend_accum = 0.0
+local input_send_accum = 0.0
+local last_sent_throttle = -1.0
+local last_sent_brake = -1.0
+local menu_poll_accum = 0.0
 local menu = nil
 
 local function emit(name, payload)
@@ -130,6 +143,44 @@ local function bind_menu()
             controls.pad_shift = settings.pad_shift
             page:set_label("pad_shift", "Pad shift: " .. Settings.pad_shift_label(settings.pad_shift))
             save_settings()
+        end)
+
+    local function tuning_labels()
+        page:set_label("roll_speed", "Near-stop roll: " .. Settings.roll_speed_label(settings.roll_speed_mph))
+        page:set_label("moving_speed", "Re-arm above: " .. Settings.moving_speed_label(settings.moving_speed_mph))
+        page:set_label("brake_threshold", "Roll brake: " .. Settings.brake_threshold_label(settings.brake_threshold_percent))
+        page:set_label("brake_throttle", "Roll max throttle: " .. Settings.brake_throttle_label(settings.brake_throttle_percent))
+    end
+
+    local function apply_tuning()
+        settings = Settings.sanitize(settings)
+        tuning_labels()
+        save_settings()
+        send_settings()
+    end
+
+    page:add_action("roll_speed", "Near-stop roll: " .. Settings.roll_speed_label(settings.roll_speed_mph),
+        "When braking in a moving car, roll the gear selection straight down to 1st at this speed.", function()
+            settings.roll_speed_mph = Settings.next_roll_speed(settings.roll_speed_mph)
+            apply_tuning()
+        end)
+
+    page:add_action("moving_speed", "Re-arm above: " .. Settings.moving_speed_label(settings.moving_speed_mph),
+        "The car must drive faster than this before the near-stop roll can trigger again.", function()
+            settings.moving_speed_mph = Settings.next_moving_speed(settings.moving_speed_mph)
+            apply_tuning()
+        end)
+
+    page:add_action("brake_threshold", "Roll brake: " .. Settings.brake_threshold_label(settings.brake_threshold_percent),
+        "How far LT must be held for the near-stop roll to trigger (100% disables it).", function()
+            settings.brake_threshold_percent = Settings.next_brake_threshold(settings.brake_threshold_percent)
+            apply_tuning()
+        end)
+
+    page:add_action("brake_throttle", "Roll max throttle: " .. Settings.brake_throttle_label(settings.brake_throttle_percent),
+        "Near-stop roll only runs while RT is at or below this (launches are unaffected).", function()
+            settings.brake_throttle_percent = Settings.next_brake_throttle(settings.brake_throttle_percent)
+            apply_tuning()
         end)
 
     page:add_toggle("dry_run", "Dry run (no writes)", "Identify and report only; never touch a gearbox.",
@@ -267,11 +318,33 @@ local function game_phone_active()
     return false
 end
 
-local function game_ui_open(phone_active)
-    if phone_active then
+-- A gun (or other non-melee weapon) out: the player may be in a gunfight, so
+-- treat it like the phone and fall back to stock automatic until it is lowered.
+-- IS_PED_ARMED typeFlags: 1 melee, 2 explosive, 4 other weapons; 6 = any gun.
+local function game_weapon_out()
+    local native = vise.native
+    if not native or type(native.call) ~= "function" then
+        return false
+    end
+    local ok, ped = pcall(native.call, "PLAYER::PLAYER_PED_ID", "->h")
+    if not ok or ped == nil then
+        return false
+    end
+    if type(native.handle_valid) == "function" then
+        local valid_ok, valid = pcall(native.handle_valid, ped)
+        if not valid_ok or not valid then
+            return false
+        end
+    end
+    local armed_ok, armed = pcall(native.call, "WEAPON::IS_PED_ARMED", "h,i32->b", ped, 6)
+    return armed_ok and armed == true
+end
+
+local function game_ui_open(phone_active, weapon_out, prompt_blocks, check_pause)
+    if phone_active or weapon_out or prompt_blocks then
         return true
     end
-    if vise.native and type(vise.native.call) == "function" then
+    if check_pause and vise.native and type(vise.native.call) == "function" then
         local ok, paused = pcall(vise.native.call, "MISC::_GET_PAUSE_STATE_FLAGS", "->b")
         if ok and paused == true then
             return true
@@ -287,6 +360,38 @@ vise.on_tick(function(dt)
     end
     clock = clock + step
 
+    local pad = read_pad()
+    local dpad_any = pad_down(pad, "DPAD_UP") or pad_down(pad, "DPAD_DOWN")
+        or pad_down(pad, "DPAD_LEFT") or pad_down(pad, "DPAD_RIGHT")
+    local lb_down = pad_down(pad, "LB")
+    if dpad_any then
+        dpad_hold = dpad_hold + step
+    else
+        dpad_hold = 0.0
+    end
+    -- Holding LB or any D-pad direction opens the game's prompt/wheel rows and
+    -- options. Hide the gear card at once, and treat it as an open UI gate so
+    -- B/X are released back to the game and shift edges are dropped. With
+    -- pad_shift = dpad, a quick D-pad tap must still shift, so only block once
+    -- the direction has been held past the prompt threshold.
+    local prompt_down = lb_down or dpad_any
+    if prompt_down then
+        prompt_linger = PROMPT_HOLD_LINGER
+    else
+        prompt_linger = math.max(0.0, prompt_linger - step)
+    end
+    -- Keep the gear card hidden for a short linger after release: the game's
+    -- prompt/wheel rows animate out slowly, and the card would otherwise pop
+    -- back in before those UI elements are gone. The input gate itself (below)
+    -- still releases with the button so driving input returns immediately.
+    input_debug.prompt_held = prompt_down or prompt_linger > 0.0
+    local dpad_blocks = dpad_any
+        and (settings.pad_shift ~= "dpad" or dpad_hold >= DPAD_PROMPT_HOLD)
+    local prompt_blocks = lb_down or dpad_blocks
+
+    local have_telemetry = type(telemetry) == "table"
+    local in_vehicle = have_telemetry and telemetry.in_vehicle == true
+
     local phone_active = game_phone_active()
     if phone_active ~= input_debug.phone_active then
         input_debug.phone_active = phone_active
@@ -294,15 +399,41 @@ vise.on_tick(function(dt)
         emit(INPUT_EVENT, { phone_active = phone_active, manual = manual })
     end
 
-    local ui_open = game_ui_open(phone_active)
+    -- Weapon-out and pause native checks only matter in a vehicle (temporary
+    -- auto / HUD / B/X gate); on foot skip them unless already open to clear.
+    local weapon_out = false
+    if in_vehicle or input_debug.weapon_out or not have_telemetry then
+        weapon_out = game_weapon_out()
+    end
+    if weapon_out ~= input_debug.weapon_out then
+        input_debug.weapon_out = weapon_out
+        raw_input = nil
+        emit(INPUT_EVENT, { weapon_out = weapon_out, manual = manual })
+    end
+
+    local check_pause = in_vehicle or input_debug.ui_open or not have_telemetry
+    local ui_open = game_ui_open(phone_active, weapon_out, prompt_blocks, check_pause)
     if ui_open ~= input_debug.ui_open then
         input_debug.ui_open = ui_open
-        raw_input = nil -- drop a B/X edge that belonged to the menu/phone
+        raw_input = nil -- drop a B/X edge that belonged to the menu/phone/weapon/prompt
         emit(INPUT_EVENT, { ui_open = ui_open, manual = manual })
     end
 
-    local pad = read_pad()
-    local input = read_input(pad, raw_input, ui_open)
+    -- The native side also reports VISE-menu/shop screens through ui_blocked;
+    -- ignore B/X for shifts while any of those owns the pad, without feeding it
+    -- back into ui_open (which would keep the gate stuck on).
+    local native_blocked = type(telemetry) == "table" and telemetry.ui_blocked == true
+    input_debug.native_blocked = native_blocked
+    local block_input = ui_open or native_blocked
+    if block_input ~= input_debug.block_input then
+        input_debug.block_input = block_input
+        raw_input = nil -- drop a B/X edge that belonged to a menu/phone/prompt/shop
+        if block_input and type(controls.cancel) == "function" then
+            controls:cancel()
+        end
+    end
+
+    local input = read_input(pad, raw_input, block_input)
     local actions = controls:update(clock, input)
 
     local function flash(previous, just)
@@ -351,13 +482,36 @@ vise.on_tick(function(dt)
     input_debug.script_manual = manual
 
     input_debug.rt = 0.0
-    if pad and type(pad.pad_axis) == "function" then
+    input_debug.lt = 0.0
+    -- Pad triggers are only consumed by the plugin in a vehicle (fallback
+    -- finder and near-stop brake gate). Send changes at once and a 10 Hz
+    -- keepalive instead of a 60 Hz event stream; skip entirely on foot.
+    if (in_vehicle or not have_telemetry) and pad and type(pad.pad_axis) == "function" then
+        local rt = 0.0
+        local lt = 0.0
         local ok, value = pcall(pad.pad_axis, "RT")
         if ok and type(value) == "number" then
-            local rt = math.clamp(value, 0, 1)
-            input_debug.rt = rt
-            emit(INPUT_EVENT, { throttle = rt, manual = manual })
+            rt = math.clamp(value, 0, 1)
         end
+        local ok_lt, value_lt = pcall(pad.pad_axis, "LT")
+        if ok_lt and type(value_lt) == "number" then
+            lt = math.clamp(value_lt, 0, 1)
+        end
+        input_debug.rt = rt
+        input_debug.lt = lt
+        input_send_accum = input_send_accum + step
+        local changed = math.abs(rt - last_sent_throttle) > 0.01
+            or math.abs(lt - last_sent_brake) > 0.01
+        if changed or input_send_accum >= 0.1 then
+            input_send_accum = 0.0
+            last_sent_throttle = rt
+            last_sent_brake = lt
+            emit(INPUT_EVENT, { throttle = rt, brake = lt, manual = manual })
+        end
+    else
+        input_send_accum = 0.0
+        last_sent_throttle = -1.0
+        last_sent_brake = -1.0
     end
 
     resend_accum = resend_accum + step
@@ -367,7 +521,11 @@ vise.on_tick(function(dt)
     end
 
     if menu then
-        pcall(menu.bridge.poll, menu.bridge)
+        menu_poll_accum = menu_poll_accum + step
+        if menu_poll_accum >= 0.1 then
+            menu_poll_accum = 0.0
+            pcall(menu.bridge.poll, menu.bridge)
+        end
         sync_accum = sync_accum + step
         if sync_accum >= 0.25 then
             sync_accum = 0
@@ -384,6 +542,13 @@ end)
 -- ---------------------------------------------------------------------------
 if vise.ui and type(vise.ui.on_hud) == "function" then
     pcall(vise.ui.on_hud, function()
+        local debug = settings.input_debug == true
+        local blocked = input_debug.ui_open == true or input_debug.native_blocked == true
+            or input_debug.prompt_held == true
+        local show_gear = not blocked and Hud.visible(telemetry, settings)
+        if not debug and not show_gear then
+            return
+        end
         local width, height = 0, 0
         if type(vise.ui.viewport_size) == "function" then
             local ok, w, h = pcall(vise.ui.viewport_size)
@@ -391,10 +556,10 @@ if vise.ui and type(vise.ui.on_hud) == "function" then
                 width, height = w, h
             end
         end
-        if settings.input_debug == true then
+        if debug then
             Hud.draw_input_debug(vise.ui, input_debug, telemetry, width, height)
         end
-        if input_debug.ui_open == true or not Hud.visible(telemetry, settings) then
+        if not show_gear then
             return
         end
         Hud.draw(vise.ui, telemetry, settings, width, height)

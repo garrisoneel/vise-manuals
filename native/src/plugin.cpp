@@ -96,6 +96,16 @@ constexpr const char *kRawInputEvent = "vise:manuals.raw_input";
 
 constexpr std::uint64_t kGetPauseStateFlags = 0x720E1FEEB8C2F549ULL;
 
+// HUD screen table (1.0.2.1): global pointer to a manager; manager+0x20 is a
+// JOAAT-sorted array of 16-byte { u32 hash; u32 pad; void* component } entries
+// and manager+0x28 is the u16 count. A screen's state getter (vtable+0x28)
+// equals image_base+0x04DF8430, with byte +0x3A == 2 and u16 +0x38 == 0; its
+// visibility flags at +0x34 are visible when (vis & 2) || !(vis & 1).
+// ShopMenu (0x4CE02008) covers Pay 'n' Spray / auto shop / mod shop menus.
+constexpr std::uint64_t kHudScreenTableRva = 0x0999ABD8ULL;
+constexpr std::uint64_t kHudScreenStateGetterRva = 0x04DF8430ULL;
+constexpr std::uint32_t kShopMenuHash = 0x4CE02008u;
+
 constexpr int kThrottleStaleTicks = 30; // ~0.5 s at 60 Hz
 constexpr double kTelemetryInterval = 0.1;
 constexpr double kLogInterval = 1.0;
@@ -115,10 +125,12 @@ struct Shared {
     std::atomic<bool> in_vehicle{false};
     std::atomic<bool> throttle_known{false};
     std::atomic<float> driver_throttle{0.0f};
+    std::atomic<float> driver_brake{0.0f};
     std::atomic<bool> enabled{true};
     std::atomic<bool> dry_run{false};
     std::atomic<bool> ui_open{false};
     std::atomic<bool> phone_active{false};
+    std::atomic<bool> weapon_out{false};
     std::atomic<int> mode{static_cast<int>(vm::Mode::Auto)};
     std::atomic<int> selected{vm::kNoGear};
     // True only while the manual selection is initialised, current and safe to
@@ -135,6 +147,12 @@ struct Shared {
     std::atomic<bool> pending_forget{false};
     std::atomic<int> over_rev_percent{115}; // legacy, ignored by Selector
     std::atomic<std::uint64_t> last_throttle_tick{0};
+
+    // Tunable near-stop roll behavior (written by settings events).
+    std::atomic<float> roll_speed_mps{vm::kRollToFirstSpeedMps};
+    std::atomic<float> moving_speed_mps{vm::kMovingSpeedMps};
+    std::atomic<float> brake_threshold{vm::kBrakeThreshold};
+    std::atomic<float> brake_throttle_max{vm::kBrakeThrottleMax};
 
     // Diagnostics.
     std::atomic<float> player_throttle{0.0f};
@@ -156,9 +174,12 @@ struct Shared {
     double since_log = 0.0;
     bool last_in_vehicle = false;
     bool last_ui_blocked = false;
-    bool last_phone_active = false;
+    bool last_stock_auto = false;
+    bool last_single_gear = false;
     bool raw_b = false;
     bool raw_x = false;
+    bool raw_initialized = false;
+    bool last_reported_in_vehicle = false;
     std::uint64_t last_vehicle_lo = 0;
     std::uint64_t last_vehicle_hi = 0;
     std::uintptr_t last_exact = 0;
@@ -301,6 +322,78 @@ bool readable_memory(const void *address, std::size_t size) noexcept
 #endif
 }
 
+template <typename T>
+T read_raw(std::uintptr_t address) noexcept
+{
+    T value{};
+    std::memcpy(&value, reinterpret_cast<const void *>(address), sizeof value);
+    return value;
+}
+
+// Called only inside hud_screen_open's SEH guard; reads are direct (no
+// VirtualQuery per pointer) so the per-tick shop check stays cheap.
+bool hud_screen_open_impl(std::uint32_t hash) noexcept
+{
+    if (g_image_base == 0)
+        return false;
+    const std::uintptr_t manager = read_raw<std::uintptr_t>(g_image_base + kHudScreenTableRva);
+    if (manager == 0)
+        return false;
+
+    const std::uintptr_t entries = read_raw<std::uintptr_t>(manager + 0x20);
+    const std::uint16_t count = read_raw<std::uint16_t>(manager + 0x28);
+    if (entries == 0 || count == 0 || count > 4096)
+        return false;
+
+    // Lower-bound binary search, same order the game's lookup uses.
+    std::size_t low = 0;
+    std::size_t high = count;
+    while (low < high) {
+        const std::size_t mid = low + (high - low) / 2;
+        const std::uint32_t entry_hash = read_raw<std::uint32_t>(entries + mid * 16u);
+        if (entry_hash >= hash)
+            high = mid;
+        else
+            low = mid + 1;
+    }
+    if (low >= count)
+        return false;
+
+    const std::uintptr_t entry = entries + low * 16u;
+    const std::uint32_t found_hash = read_raw<std::uint32_t>(entry);
+    const std::uintptr_t component = read_raw<std::uintptr_t>(entry + 8);
+    if (found_hash != hash || component == 0)
+        return false;
+
+    const std::uintptr_t vtable = read_raw<std::uintptr_t>(component);
+    if (vtable == 0)
+        return false;
+    const std::uintptr_t state_getter = read_raw<std::uintptr_t>(vtable + 0x28);
+    if (state_getter != g_image_base + kHudScreenStateGetterRva)
+        return false;
+
+    const std::uint8_t state = read_raw<std::uint8_t>(component + 0x3A);
+    const std::uint16_t reserved = read_raw<std::uint16_t>(component + 0x38);
+    const std::uint32_t visibility = read_raw<std::uint32_t>(component + 0x34);
+    if (state != 2 || reserved != 0)
+        return false;
+    return (visibility & 2u) != 0u || (visibility & 1u) == 0u;
+}
+
+bool hud_screen_open(std::uint32_t hash) noexcept
+{
+#if defined(_MSC_VER)
+    __try {
+        return hud_screen_open_impl(hash);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#else
+    (void)hash;
+    return false;
+#endif
+}
+
 // A gearbox pointer comes from the game and should be valid, but a wrong offset
 // on a build that happens to share the prologue must not take the game down from
 // a physics thread. The first reads are guarded; a fault disables the mod.
@@ -340,31 +433,30 @@ float on_gearbox_update(void *gearbox, float throttle, float idle, float top,
                           a9, a10, a11, a12, a13, a14);
     };
 
-    // Automatic, disabled, faulted off, or on the phone: touch nothing, read
-    // nothing, just run the game's own transmission. This also keeps every
-    // traffic car on the stock path at all times. While on the phone the game
-    // shifts automatically; when the call ends the tick re-inherits the car's
-    // current gear before manual clamping is armed again.
+    // Automatic, disabled, faulted off, on the phone/call or with a weapon out:
+    // touch nothing, read nothing, just run the game's own transmission. This
+    // also keeps every traffic car on the stock path at all times. While
+    // temporarily automatic the game shifts itself; when it ends the tick
+    // re-inherits the car's current gear before manual clamping is armed again.
     if (shared.mode.load(std::memory_order_relaxed) != static_cast<int>(vm::Mode::Manual) ||
         !shared.enabled.load(std::memory_order_relaxed) ||
         shared.faulted_off.load(std::memory_order_relaxed) ||
-        shared.phone_active.load(std::memory_order_relaxed))
+        shared.phone_active.load(std::memory_order_relaxed) ||
+        shared.weapon_out.load(std::memory_order_relaxed))
         return call_original();
 
-    vm::Snapshot snapshot;
-    if (!read_gearbox_guarded(gearbox, engine_speed, top, snapshot))
-        return call_original();
-    const std::uint64_t tick = shared.tick.load(std::memory_order_relaxed);
     const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(gearbox);
-    const bool is_candidate = shared.candidate.load(std::memory_order_relaxed) == address;
-
     const std::uintptr_t exact = shared.exact_gearbox.load(std::memory_order_relaxed);
-    bool mine = is_candidate;
     if (exact != 0) {
-        mine = address == exact;
-        if (mine)
-            shared.candidate.store(address, std::memory_order_relaxed);
+        // Every traffic gearbox calls this update every physics step. With an
+        // exact link only the player's gearbox needs a snapshot read.
+        if (address != exact)
+            return call_original();
     } else if (!shared.in_vehicle.load(std::memory_order_relaxed)) {
+        // On foot with no exact link there is nothing to clamp or find: drop
+        // any stale candidate/finder without touching gearbox memory.
+        const bool is_candidate =
+            shared.candidate.load(std::memory_order_relaxed) == address;
         if (is_candidate)
             shared.candidate.store(0, std::memory_order_relaxed);
         bool expected = false;
@@ -373,8 +465,22 @@ float on_gearbox_update(void *gearbox, float throttle, float idle, float top,
             shared.finder.reset();
             shared.finder_busy.store(false, std::memory_order_release);
         }
-        mine = false;
+        return call_original();
+    }
+
+    vm::Snapshot snapshot;
+    if (!read_gearbox_guarded(gearbox, engine_speed, top, snapshot))
+        return call_original();
+    const std::uint64_t tick = shared.tick.load(std::memory_order_relaxed);
+    bool mine = false;
+    if (exact != 0) {
+        mine = true; // address == exact was checked above
+        shared.candidate.store(address, std::memory_order_relaxed);
     } else {
+        // Exact link unavailable while in a vehicle: scored finder fallback.
+        const bool is_candidate =
+            shared.candidate.load(std::memory_order_relaxed) == address;
+        mine = is_candidate;
         bool expected = false;
         if (shared.finder_busy.compare_exchange_strong(expected, true,
                                                        std::memory_order_acquire)) {
@@ -403,6 +509,7 @@ float on_gearbox_update(void *gearbox, float throttle, float idle, float top,
         !shared.faulted_off.load(std::memory_order_relaxed) &&
         shared.enabled.load(std::memory_order_relaxed) &&
         !shared.dry_run.load(std::memory_order_relaxed) && vm::plausible(snapshot) &&
+        !vm::has_single_forward_gear(snapshot) &&
         shared.mode.load(std::memory_order_relaxed) == static_cast<int>(vm::Mode::Manual)) {
         const int selected = shared.selected.load(std::memory_order_relaxed);
         if (selected >= 0) {
@@ -565,7 +672,12 @@ void update_exact_gearbox(const vise::NativeHandle &ped, bool in_vehicle) noexce
     const bool snapshot_ok =
         gearbox_readable &&
         read_gearbox_guarded(reinterpret_cast<void *>(gearbox), 0.0f, 0.0f, snapshot);
-    const bool valid = snapshot_ok && vm::plausible(snapshot);
+    // A one-gear car is still linked so the tick can hide the HUD and release
+    // B/X for it; it is never clamped (plausible() rejects count < 2 and the
+    // detour skips has_single_forward_gear anyway).
+    const bool valid =
+        snapshot_ok &&
+        (vm::plausible(snapshot) || vm::has_single_forward_gear(snapshot));
 
     if (!valid) {
         const std::uint64_t now = shared.tick.load(std::memory_order_relaxed);
@@ -645,6 +757,20 @@ void apply_settings(std::string_view payload) noexcept
             number = 200.0;
         g_shared.over_rev_percent.store(static_cast<int>(number));
     }
+    const auto clamp_number = [&](const char *key, double low, double high, float scale,
+                                  std::atomic<float> &target) {
+        if (vm::jsonlite::get_number(payload, key, number)) {
+            if (number < low)
+                number = low;
+            if (number > high)
+                number = high;
+            target.store(static_cast<float>(number) * scale, std::memory_order_relaxed);
+        }
+    };
+    clamp_number("roll_speed_mps", 0.1, 15.0, 1.0f, g_shared.roll_speed_mps);
+    clamp_number("moving_speed_mps", 0.2, 25.0, 1.0f, g_shared.moving_speed_mps);
+    clamp_number("brake_threshold_percent", 0.0, 100.0, 0.01f, g_shared.brake_threshold);
+    clamp_number("brake_throttle_percent", 0.0, 100.0, 0.01f, g_shared.brake_throttle_max);
 }
 
 void VISE_CALL on_settings(void *, vise_str_view_t, vise_str_view_t payload) noexcept
@@ -662,6 +788,16 @@ void VISE_CALL on_input(void *, vise_str_view_t, vise_str_view_t payload) noexce
         if (throttle > 1.0)
             throttle = 1.0;
         g_shared.driver_throttle.store(static_cast<float>(throttle));
+        g_shared.throttle_known.store(true);
+        g_shared.last_throttle_tick.store(g_shared.tick.load(std::memory_order_relaxed));
+    }
+    double brake = 0.0;
+    if (vm::jsonlite::get_number(json, "brake", brake)) {
+        if (brake < 0.0)
+            brake = 0.0;
+        if (brake > 1.0)
+            brake = 1.0;
+        g_shared.driver_brake.store(static_cast<float>(brake));
         g_shared.throttle_known.store(true);
         g_shared.last_throttle_tick.store(g_shared.tick.load(std::memory_order_relaxed));
     }
@@ -683,6 +819,14 @@ void VISE_CALL on_input(void *, vise_str_view_t, vise_str_view_t payload) noexce
         if (!flag)
             g_shared.manual_ready.store(false, std::memory_order_release);
         g_shared.phone_active.store(flag, std::memory_order_release);
+        g_shared.manual_ready.store(false, std::memory_order_release);
+    }
+    if (vm::jsonlite::get_bool(json, "weapon_out", flag)) {
+        // Same contract as the phone gate: weapon out (gunfight) temporarily
+        // falls back to stock automatic and resumes manual in the current gear.
+        if (!flag)
+            g_shared.manual_ready.store(false, std::memory_order_release);
+        g_shared.weapon_out.store(flag, std::memory_order_release);
         g_shared.manual_ready.store(false, std::memory_order_release);
     }
     if (vm::jsonlite::get_bool(json, "forget_car", flag))
@@ -707,7 +851,7 @@ const char *refusal_name(vm::ShiftOutcome outcome) noexcept
 }
 
 void emit_telemetry(const vm::Snapshot &snapshot, bool valid,
-                    vm::ShiftOutcome refusal, bool ui_blocked) noexcept
+                    vm::ShiftOutcome refusal, bool ui_blocked, bool single_gear) noexcept
 {
     const bool manual = g_shared.mode.load() == static_cast<int>(vm::Mode::Manual);
     const int selected = g_shared.selected.load();
@@ -730,10 +874,11 @@ void emit_telemetry(const vm::Snapshot &snapshot, bool valid,
     std::snprintf(buffer, sizeof buffer,
                   "{\"in_vehicle\":%s,\"identified\":%s,\"valid\":%s,\"readable\":%s,"
                   "\"manual\":%s,\"enabled\":%s,\"dry_run\":%s,\"ui_blocked\":%s,"
-                  "\"gear\":%d,"
+                  "\"weapon_out\":%s,\"single_gear\":%s,\"gear\":%d,"
                   "\"engaged\":%d,\"wanted\":%d,\"gears\":%d,\"reverse\":%d,"
-                  "\"min\":%d,\"max\":%d,\"first\":%d,\"rpm\":%.0f,\"redline\":%.0f,"
-                  "\"ratio\":%.3f,\"speed\":%.2f,\"throttle\":%.2f,"
+                  "\"min\":%d,\"max\":%d,\"first\":%d,\"rpm\":%.0f,"
+                  "\"redline\":%.0f,"
+                  "\"ratio\":%.3f,\"speed\":%.2f,\"throttle\":%.2f,\"brake\":%.2f,"
                   "\"call_throttle\":%.2f,\"throttle_known\":%s,"
                   "\"refused\":%s,\"reason\":\"%s\"}",
                   g_shared.in_vehicle.load() ? "true" : "false",
@@ -741,10 +886,14 @@ void emit_telemetry(const vm::Snapshot &snapshot, bool valid,
                   readable ? "true" : "false", manual ? "true" : "false",
                   g_shared.enabled.load() ? "true" : "false",
                   g_shared.dry_run.load() ? "true" : "false",
-                  ui_blocked ? "true" : "false", selected, engaged, wanted, gears,
+                  ui_blocked ? "true" : "false",
+                  g_shared.weapon_out.load() ? "true" : "false",
+                  single_gear ? "true" : "false",
+                  selected, engaged, wanted, gears,
                   reverse, min_gear, max_gear, first, rpm, redline, ratio,
                   static_cast<double>(g_shared.player_speed),
                   static_cast<double>(g_shared.driver_throttle.load()),
+                  static_cast<double>(g_shared.driver_brake.load()),
                   static_cast<double>(g_shared.player_throttle.load()),
                   g_shared.throttle_known.load() ? "true" : "false",
                   refused ? "true" : "false", reason);
@@ -774,8 +923,14 @@ void emit_raw_shift_input() noexcept
     Shared &shared = g_shared;
     const bool b = (state.buttons & 0x2000u) != 0;
     const bool x = (state.buttons & 0x4000u) != 0;
-    const bool b_just = b && !shared.raw_b;
-    const bool x_just = x && !shared.raw_x;
+    const bool first = !shared.raw_initialized;
+    // Only send B/X state changes instead of a 60 Hz event stream. The script
+    // keeps the last payload, so b_down/x_down stay accurate while masking.
+    if (!first && b == shared.raw_b && x == shared.raw_x)
+        return;
+    const bool b_just = !first && b && !shared.raw_b;
+    const bool x_just = !first && x && !shared.raw_x;
+    shared.raw_initialized = true;
     shared.raw_b = b;
     shared.raw_x = x;
     char buffer[96];
@@ -791,15 +946,6 @@ void VISE_CALL on_tick(void *, double dt_seconds)
     Shared &shared = g_shared;
     const std::uint64_t tick = shared.tick.fetch_add(1u, std::memory_order_relaxed) + 1u;
 
-    emit_raw_shift_input();
-    const bool paused = g_host.has_natives() && query_bool0(kGetPauseStateFlags);
-    const bool phone_active = shared.phone_active.load(std::memory_order_relaxed);
-    // One UI-blocking criterion shared by B/X passthrough and the HUD: pause,
-    // map, phone/call and the VISE overlay menu.
-    const bool ui_blocked =
-        paused || shared.ui_open.load(std::memory_order_relaxed) || phone_active ||
-        g_host.is_menu_open();
-
     // Where the player is, by the game's own word.
     vise::NativeHandle ped{};
     bool in_vehicle = false;
@@ -813,7 +959,29 @@ void VISE_CALL on_tick(void *, double dt_seconds)
     }
     shared.in_vehicle.store(in_vehicle);
     shared.player_speed = speed;
+    if (in_vehicle != shared.last_reported_in_vehicle) {
+        shared.last_reported_in_vehicle = in_vehicle;
+        shared.since_telemetry = kTelemetryInterval; // tell the script at once
+    }
     update_exact_gearbox(ped, in_vehicle);
+
+    // Pause and shop-menu checks only matter while in a vehicle (B/X masking
+    // and the gear card are off on foot), so skip those calls entirely on foot.
+    const bool paused =
+        in_vehicle && g_host.has_natives() && query_bool0(kGetPauseStateFlags);
+    const bool phone_active = shared.phone_active.load(std::memory_order_relaxed);
+    const bool weapon_out = shared.weapon_out.load(std::memory_order_relaxed);
+    // Temporary stock-auto states: phone/call and weapon out (gunfight). Both
+    // bypass clamping, release B/X and hide the HUD, then resume manual in the
+    // car's current gear when they end.
+    const bool stock_auto = phone_active || weapon_out;
+    const bool shop_menu_open = in_vehicle && hud_screen_open(kShopMenuHash);
+    // One UI-blocking criterion shared by B/X passthrough and the HUD: pause,
+    // map, phone/call, weapon out, VISE overlay menu and shop menus (Pay 'n'
+    // Spray / auto shop / mod shop).
+    const bool ui_blocked =
+        paused || shared.ui_open.load(std::memory_order_relaxed) || stock_auto ||
+        g_host.is_menu_open() || shop_menu_open;
 
     if (!in_vehicle && shared.last_in_vehicle) {
         shared.selector.clear_selection();
@@ -854,6 +1022,12 @@ void VISE_CALL on_tick(void *, double dt_seconds)
     vm::Snapshot snapshot;
     std::uint32_t snapshot_seq = 0;
     const bool valid = read_snapshot(snapshot, &snapshot_seq) && vm::plausible(snapshot);
+    const std::uintptr_t exact_now = shared.exact_gearbox.load(std::memory_order_relaxed);
+    const std::uintptr_t published_now =
+        shared.snapshot_gearbox.load(std::memory_order_relaxed);
+    const bool single_gear =
+        snapshot.readable && vm::has_single_forward_gear(snapshot) &&
+        (exact_now == 0 || published_now == exact_now);
 
     const int requested_mode = shared.pending_mode.exchange(-1);
     if (requested_mode >= 0) {
@@ -880,7 +1054,6 @@ void VISE_CALL on_tick(void *, double dt_seconds)
     // A new car always starts from the lowest forward gear in manual, never
     // from whatever gear the previous car (or the new car's automatic box)
     // happened to be in. Wait for a snapshot published by that car's gearbox.
-    const std::uintptr_t exact_now = shared.exact_gearbox.load(std::memory_order_relaxed);
     if (exact_now != shared.last_car_exact) {
         shared.last_car_exact = exact_now;
         if (exact_now != 0 && shared.selector.mode() == vm::Mode::Manual) {
@@ -895,24 +1068,26 @@ void VISE_CALL on_tick(void *, double dt_seconds)
         }
     }
 
-    // On the phone the transmission runs stock automatic (the detour bypasses
-    // while phone_active is true). When the call/phone ends, manual resumes in
-    // whatever gear the car is in now: wait for a fresh snapshot, then adopt its
-    // engaged gear instead of jumping back to the old selection.
-    if (shared.last_phone_active && !phone_active) {
+    // On the phone/call or with a weapon out the transmission runs stock
+    // automatic (the detour bypasses while stock_auto is true). When it ends,
+    // manual resumes in whatever gear the car is in now: wait for a fresh
+    // snapshot, then adopt its engaged gear instead of jumping back to the old
+    // selection.
+    if (shared.last_stock_auto && !stock_auto) {
         if (shared.selector.mode() == vm::Mode::Manual && in_vehicle) {
             shared.selector.clear_selection();
             shared.manual_ready.store(false, std::memory_order_release);
             shared.manual_init_pending = true;
             shared.manual_init_seq = shared.snap_seq.load(std::memory_order_acquire);
-            // If a car change happened while on the phone, keep its force-first.
+            // If a car change happened while temporarily automatic, keep its
+            // force-first rule.
             g_host.log(VISE_LOG_INFO,
-                       "vise-manuals: phone/call ended; resuming manual in the current gear");
+                       "vise-manuals: phone/call/weapon ended; resuming manual in the current gear");
         }
     }
-    shared.last_phone_active = phone_active;
+    shared.last_stock_auto = stock_auto;
 
-    if (in_vehicle && !phone_active) {
+    if (in_vehicle && !stock_auto) {
         if (shared.manual_init_pending) {
             const std::uintptr_t published =
                 shared.snapshot_gearbox.load(std::memory_order_relaxed);
@@ -932,37 +1107,59 @@ void VISE_CALL on_tick(void *, double dt_seconds)
         }
     }
 
-    // Coming to a complete stop rolls the manual selection back to the lowest
-    // forward gear (normally 1st), so the game's stock LT-hold reverse works.
-    if (!in_vehicle || phone_active || shared.selector.mode() != vm::Mode::Manual ||
-        shared.manual_init_pending || !valid) {
+    // Near-stop roll to 1st: once the car has been moving above the re-arm
+    // speed and then slows to the roll speed while braking (LT held without
+    // meaningful throttle), roll straight to the lowest forward gear so the car
+    // reaches a real stop and the stock LT brake-to-reverse path works. Only
+    // fires while braking; coasting or low-speed launches leave the gear alone.
+    if (!in_vehicle || stock_auto || single_gear ||
+        shared.selector.mode() != vm::Mode::Manual || shared.manual_init_pending || !valid) {
         shared.stop_tracker.reset();
-    } else if (shared.stop_tracker.update(speed)) {
-        if (shared.selector.selected() > vm::lowest_forward(snapshot))
-            shared.selector.reset_to_first(snapshot);
+    } else {
+        const bool inputs_known = shared.throttle_known.load(std::memory_order_relaxed);
+        const float brake = shared.driver_brake.load(std::memory_order_relaxed);
+        const float driver_throttle = shared.driver_throttle.load(std::memory_order_relaxed);
+        const float brake_threshold = shared.brake_threshold.load(std::memory_order_relaxed);
+        const float brake_throttle_max =
+            shared.brake_throttle_max.load(std::memory_order_relaxed);
+        const bool braking = vm::braking_for_roll(brake, inputs_known, driver_throttle,
+                                                  brake_threshold, brake_throttle_max);
+        float roll_speed = shared.roll_speed_mps.load(std::memory_order_relaxed);
+        float moving_speed = shared.moving_speed_mps.load(std::memory_order_relaxed);
+        if (!(moving_speed > roll_speed + 0.05f))
+            moving_speed = roll_speed + 0.05f;
+        if (shared.stop_tracker.update(speed, roll_speed, moving_speed, braking)) {
+            if (shared.selector.selected() > vm::lowest_forward(snapshot))
+                shared.selector.reset_to_first(snapshot);
+        }
     }
 
     const int shift = shared.pending_shift.exchange(0);
     vm::ShiftResult result;
     vm::ShiftOutcome outcome = vm::ShiftOutcome::None;
-    if (shift != 0 && valid && in_vehicle && !phone_active) {
+    if (shift != 0 && valid && in_vehicle && !stock_auto && !single_gear) {
         result = shift > 0 ? shared.selector.up(snapshot) : shared.selector.down(snapshot);
         outcome = result.outcome;
     }
 
     shared.mode.store(static_cast<int>(shared.selector.mode()));
     shared.selected.store(shared.selector.selected());
-    shared.manual_ready.store(in_vehicle && !phone_active &&
+    shared.manual_ready.store(in_vehicle && !stock_auto && !single_gear &&
                                   shared.selector.mode() == vm::Mode::Manual &&
                                   !shared.manual_init_pending &&
                                   shared.selector.selected() >= 0,
                               std::memory_order_release);
-    update_input_suppress(in_vehicle &&
-                          shared.mode.load(std::memory_order_relaxed) ==
-                              static_cast<int>(vm::Mode::Manual) &&
-                          shared.enabled.load(std::memory_order_relaxed) &&
-                          !shared.faulted_off.load(std::memory_order_relaxed) &&
-                          !ui_blocked && g_has_events);
+    // One-gear cars behave as automatic: no HUD card, no B/X capture and no
+    // clamping; the stock transmission drives them.
+    const bool suppress_shift_buttons =
+        in_vehicle &&
+        shared.mode.load(std::memory_order_relaxed) == static_cast<int>(vm::Mode::Manual) &&
+        shared.manual_ready.load(std::memory_order_relaxed) &&
+        shared.enabled.load(std::memory_order_relaxed) &&
+        !shared.faulted_off.load(std::memory_order_relaxed) && !ui_blocked &&
+        g_has_events;
+    update_input_suppress(suppress_shift_buttons);
+    emit_raw_shift_input();
 
     if (outcome != vm::ShiftOutcome::None && outcome != vm::ShiftOutcome::Ok) {
         shared.refusal = outcome;
@@ -978,11 +1175,15 @@ void VISE_CALL on_tick(void *, double dt_seconds)
         shared.last_ui_blocked = ui_blocked;
         shared.since_telemetry = kTelemetryInterval; // hide/show the HUD at once
     }
+    if (single_gear != shared.last_single_gear) {
+        shared.last_single_gear = single_gear;
+        shared.since_telemetry = kTelemetryInterval; // hide/show the HUD at once
+    }
 
     shared.since_telemetry += dt_seconds;
     if (shared.since_telemetry >= kTelemetryInterval) {
         shared.since_telemetry = 0.0;
-        emit_telemetry(snapshot, valid, shared.refusal, ui_blocked);
+        emit_telemetry(snapshot, valid, shared.refusal, ui_blocked, single_gear);
     }
 
     const std::uint32_t faults = shared.faults.load(std::memory_order_relaxed);

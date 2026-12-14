@@ -188,6 +188,44 @@ void test_clamp_and_lowest()
         vm::Snapshot s = car(7, 0, 2, 3, 0, 0);
         CHECK(vm::manual_start_gear(s) == 2);
     }
+
+    TEST("single gear: reverse + one forward gear is detected");
+    {
+        vm::Snapshot s = car(2, 0, 0, 1, 1, 1);
+        CHECK(vm::has_single_forward_gear(s));
+        CHECK(vm::plausible(s)); // count 2 is plausible, but the detour skips single gear
+    }
+
+    TEST("single gear: a normal car is not single gear");
+    {
+        vm::Snapshot s = car(7, 0, 0, 6, 3, 3);
+        CHECK(!vm::has_single_forward_gear(s));
+    }
+
+    TEST("single gear: one forward gear with no reverse index");
+    {
+        vm::Snapshot s = car(1, -1, 0, 0, 0, 0);
+        CHECK(vm::has_single_forward_gear(s));
+        CHECK(!vm::plausible(s)); // count 1 is recognised but never clamped
+    }
+
+    TEST("single gear: two forward gears with no reverse is not single gear");
+    {
+        vm::Snapshot s = car(2, -1, 0, 1, 1, 1);
+        CHECK(!vm::has_single_forward_gear(s));
+    }
+
+    TEST("single gear: unreadable/malformed snapshots are rejected");
+    {
+        vm::Snapshot empty;
+        CHECK(!vm::has_single_forward_gear(empty));
+        vm::Snapshot s = car(2, 0, 0, 1, 1, 1);
+        s.first = 5;
+        CHECK(!vm::has_single_forward_gear(s));
+        s = car(2, 0, 0, 1, 1, 1);
+        s.ratios_ok = false;
+        CHECK(!vm::has_single_forward_gear(s));
+    }
 }
 
 void test_over_rev()
@@ -388,55 +426,103 @@ void test_selector()
 
 void test_stop_tracker()
 {
-    TEST("stop tracker: a moving car coming to a complete stop triggers once");
+    TEST("stop tracker: a moving car slowing to near-stop triggers once while braking");
     {
         vm::StopTracker tracker;
-        CHECK(!tracker.update(10.0f));
+        CHECK(!tracker.update(5.0f));
+        CHECK(!tracker.update(0.3f)); // between roll and re-arm: no trigger
+        CHECK(tracker.update(0.2f));
+        CHECK(!tracker.update(0.0f));
+    }
+
+    TEST("stop tracker: does not trigger without braking, triggers once braking at a crawl");
+    {
+        vm::StopTracker tracker;
+        CHECK(!tracker.update(5.0f, vm::kRollToFirstSpeedMps, vm::kMovingSpeedMps, false));
+        CHECK(!tracker.update(0.2f, vm::kRollToFirstSpeedMps, vm::kMovingSpeedMps, false));
+        CHECK(tracker.update(0.2f, vm::kRollToFirstSpeedMps, vm::kMovingSpeedMps, true));
+        CHECK(!tracker.update(0.1f, vm::kRollToFirstSpeedMps, vm::kMovingSpeedMps, true));
+    }
+
+    TEST("stop tracker: a car already stopped/near-stopped does not trigger");
+    {
+        vm::StopTracker tracker;
+        CHECK(!tracker.update(0.0f));
         CHECK(!tracker.update(0.2f));
-        CHECK(tracker.update(0.05f));
         CHECK(!tracker.update(0.0f));
     }
 
-    TEST("stop tracker: a car already stopped does not trigger");
+    TEST("stop tracker: no trigger below the moving threshold");
     {
         vm::StopTracker tracker;
-        CHECK(!tracker.update(0.0f));
-        CHECK(!tracker.update(0.05f));
-        CHECK(!tracker.update(0.0f));
-    }
-
-    TEST("stop tracker: no trigger from small speed noise below moving threshold");
-    {
-        vm::StopTracker tracker;
-        CHECK(!tracker.update(0.15f));
+        CHECK(!tracker.update(0.3f));
         CHECK(!tracker.update(0.0f));
     }
 
     TEST("stop tracker: re-arms after driving again");
     {
         vm::StopTracker tracker;
-        CHECK(!tracker.update(1.0f));
-        CHECK(tracker.update(0.0f));
+        CHECK(!tracker.update(0.6f));
+        CHECK(tracker.update(0.2f));
         CHECK(!tracker.update(0.0f));
         CHECK(!tracker.update(0.6f));
-        CHECK(tracker.update(0.0f));
+        CHECK(tracker.update(0.1f));
     }
 
     TEST("stop tracker: reset clears the moving state");
     {
         vm::StopTracker tracker;
-        CHECK(!tracker.update(3.0f));
+        CHECK(!tracker.update(5.0f));
         tracker.reset();
-        CHECK(!tracker.update(0.0f));
+        CHECK(!tracker.update(0.1f));
     }
 
     TEST("stop tracker: NaN is ignored");
     {
         vm::StopTracker tracker;
-        CHECK(!tracker.update(3.0f));
+        CHECK(!tracker.update(5.0f));
         const float nan = std::numeric_limits<float>::quiet_NaN();
         CHECK(!tracker.update(nan));
-        CHECK(tracker.update(0.0f));
+        CHECK(tracker.update(0.1f));
+    }
+
+    TEST("stop tracker: custom roll and re-arm speeds are respected");
+    {
+        vm::StopTracker tracker;
+        const float roll = 0.67f;   // 1.5 mph
+        const float moving = 1.34f; // 3.0 mph
+        CHECK(!tracker.update(2.0f, roll, moving));
+        CHECK(!tracker.update(1.0f, roll, moving)); // between: no trigger
+        CHECK(tracker.update(0.5f, roll, moving));
+        CHECK(!tracker.update(0.2f, roll, moving));
+    }
+
+    TEST("stop tracker: invalid speed thresholds do not trigger");
+    {
+        vm::StopTracker tracker;
+        CHECK(!tracker.update(5.0f, 2.0f, 2.0f)); // moving must exceed roll
+        CHECK(!tracker.update(5.0f, 0.0f, 3.0f)); // roll must be positive
+        CHECK(!tracker.update(0.0f, 2.0f, 3.0f));
+    }
+}
+
+void test_braking_for_roll()
+{
+    TEST("roll brake: LT above threshold with low throttle triggers");
+    {
+        CHECK(vm::braking_for_roll(0.8f, true, 0.0f));
+        CHECK(vm::braking_for_roll(1.0f, true, 0.25f));
+        CHECK(!vm::braking_for_roll(0.75f, true, 0.0f)); // must exceed threshold
+        CHECK(!vm::braking_for_roll(0.8f, false, 0.0f)); // stale/no pad input
+        CHECK(!vm::braking_for_roll(0.8f, true, 0.3f));  // throttle too high
+    }
+
+    TEST("roll brake: thresholds are tunable");
+    {
+        CHECK(vm::braking_for_roll(0.55f, true, 0.1f, 0.5f, 0.25f));
+        CHECK(!vm::braking_for_roll(0.45f, true, 0.1f, 0.5f, 0.25f));
+        CHECK(vm::braking_for_roll(0.9f, true, 0.4f, 0.5f, 0.5f));
+        CHECK(!vm::braking_for_roll(1.0f, true, 0.0f, 1.0f, 0.25f)); // 100% LT disables
     }
 }
 
@@ -800,6 +886,7 @@ int main()
     test_over_rev();
     test_selector();
     test_stop_tracker();
+    test_braking_for_roll();
     test_identity();
     test_finder();
     test_gearbox_memory();

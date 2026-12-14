@@ -1,5 +1,71 @@
 # Changelog
 
+## 1.2.0
+
+- **Tick/detour overhead reduced (FPS work).** The gearbox detour no longer
+  reads traffic gearboxes in manual mode when the exact player link is known
+  (non-player pointers return before any snapshot read), and on foot with no
+  exact link it returns without reading gearbox memory at all. The native tick
+  skips the pause native and shop-menu screen check on foot, and reads the HUD
+  screen table with direct SEH-guarded reads instead of per-pointer
+  `VirtualQuery` calls. Raw B/X events are emitted only on state changes rather
+  than every tick; the script sends throttle/brake only in a vehicle, on trigger
+  changes or a 10 Hz keepalive (previously 60 Hz everywhere); weapon-out/pause
+  native queries are skipped on foot; telemetry flushes immediately when
+  `in_vehicle` changes; the HUD callback exits before querying the viewport when
+  nothing is drawn and caches the font/measurement; the menu bridge polls at
+  10 Hz.
+- **Near-stop roll to 1st is braking-only and tunable; stall auto-downshift is
+  removed.** Holding 2nd/3rd keeps the engine coupled and in most cars prevents
+  an exact 0 m/s stop, so the roll remains the way to reach a stop and the stock
+  LT reverse. It now requires the brake condition (`vm::braking_for_roll`: live
+  pad input, `brake > brake_threshold_percent`, `throttle <=
+  brake_throttle_percent`) and fires only when a car that was moving above the
+  re-arm speed slows to at/below the roll speed. Defaults follow the tuned
+  values: `roll_speed_mph = 0.5`, `moving_speed_mph = 1.0`,
+  `brake_threshold_percent = 75` (100 disables the roll) and
+  `brake_throttle_percent = 25`. The four values are cycling actions in the
+  VISE menu (`Near-stop roll`, `Re-arm above`, `Roll brake`,
+  `Roll max throttle`) and live atomics in the plugin. The RPM/idle stall
+  downshift experiment (`approaching_stall`, `Snapshot::idle`,
+  `stall_idle_percent`, telemetry `idle_rpm`) is deleted; an old
+  `stall_idle_percent` saved key is ignored.
+- **Weapon out temporarily defaults to automatic (gunfight detector).** The
+  script checks `WEAPON::IS_PED_ARMED(playerPed, 6)` (guns/explosives, not
+  melee) each tick and emits `weapon_out`. While a non-melee weapon is out the
+  detour bypasses to stock automatic, B/X are released (X reloads again), the
+  HUD hides, and shifts/roll are ignored. Lowering the weapon disarms
+  `manual_ready`, waits for a fresh snapshot and resumes manual in the car's
+  current gear, exactly like the phone flow. Telemetry reports `weapon_out`.
+- **HUD hides and B/X are released while holding LB or any D-pad direction.**
+  The LB wheel and D-pad prompt rows/options share the bottom corner and use
+  B/X. `input_debug.prompt_held` (from `vise.input.pad_is_down` for LB or any
+  D-pad direction) hides the gear card at once, and the hold enters the
+  script's `ui_open` prompt gate: raw B/X edges are dropped, pending taps are
+  cancelled, and the native `ui_blocked` gate releases the B/X mask so options
+  can be selected. The card hide lingers for 0.5 s after release so it does not
+  pop back in before the game's slow prompt/wheel close animation finishes
+  (the B/X input gate still releases with the button). With `pad_shift = dpad`,
+  a direction must be held past 0.25 s before it blocks so quick D-pad taps
+  still shift; releasing the prompt never causes a shift.
+- **Shop menus participate in the UI gate (Pay 'n' Spray / auto shop / mod
+  shop).** The native tick reads the game's HUD screen table
+  (`image_base + 0x0999ABD8` -> manager -> sorted 16-byte entries) and checks
+  the `ShopMenu` screen (`0x4CE02008`) with the same state/getter/visibility
+  rules the game uses (`vtable+0x28 == image_base+0x04DF8430`, state `+0x3A ==
+  2`, `+0x38 == 0`, visibility `+0x34`: `(vis & 2) || !(vis & 1)`), all under
+  the SEH guard. A visible `ShopMenu` sets `ui_blocked`, releasing
+  B/X back to the game, hiding the HUD and flushing telemetry. The Luau script
+  also treats telemetry `ui_blocked` as input-blocking (dropping raw B/X edges
+  and cancelling pending taps) without feeding it back into `ui_open`.
+- **One-gear vehicles now run as automatic.** `vm::has_single_forward_gear`
+  detects a gearbox with only one forward gear (`count - first <= 1`, including
+  a no-reverse count-1 layout). The exact link still recognises the player's car
+  so the plugin can switch behavior, but it never clamps the gearbox, ignores
+  shifts, skips stop roll-to-first, hides the HUD (`single_gear` in telemetry)
+  and releases B/X back to the game. The stock transmission drives it; switching
+  back to a multi-gear car resumes manual normally.
+
 ## 1.1.0
 
 - **Removed reverse-as-a-gear entirely.** The `reverse` setting, menu action,

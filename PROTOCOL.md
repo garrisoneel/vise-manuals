@@ -14,13 +14,17 @@ and HUD are harmless, and shifts go nowhere.
 ### `vise:manuals.input` — pad throttle (every tick while a pad is connected)
 
 ```json
-{"throttle": 0.42, "manual": true}
+{"throttle": 0.42, "brake": 0.0, "manual": true}
 ```
 
-The pad's RT, 0..1, plus the script's manual flag. The primary player-gearbox
-link is the exact vehicle → gearbox chain (see `SPEC.md` /
-`docs/current-state.md`); the plugin still records driver throttle for
-telemetry (`RT`) and the scored-finder fallback.
+The pad's RT/`throttle` and LT/`brake`, 0..1, plus the script's manual flag. The
+primary player-gearbox link is the exact vehicle → gearbox chain (see `SPEC.md`
+/ `docs/current-state.md`); the plugin still records driver throttle for
+telemetry (`RT`), the scored-finder fallback, and uses both throttle and brake
+for the near-stop roll's brake gate. Either key refreshes
+`last_throttle_tick`/`throttle_known`. To keep the event bus quiet the script
+sends this only while in a vehicle, immediately when a trigger changes by more
+than 0.01 and otherwise as a 10 Hz keepalive (no 60 Hz stream; nothing on foot).
 
 ### `vise:manuals.input` — shift request
 
@@ -33,29 +37,40 @@ The plugin decides whether the shift is allowed (top gear, mission cap) using
 the gearbox it read this physics step, and reports the result in telemetry.
 Downshifting at the lowest forward gear does nothing; the mod never selects
 reverse. There is no mod-side over-rev block; the game's limiter decides. Shifts
-are ignored unless the player is in a vehicle, in manual mode, and not on the
-phone; a complete stop in manual rolls the selection to the lowest forward gear
-in the tick.
+are ignored unless the player is in a vehicle, in manual mode, and not in
+temporary automatic (phone/call or weapon out); in manual the tick rolls the
+selection straight to the lowest forward gear at the tunable near-stop speed
+while braking (LT/RT thresholds, see `SPEC.md`). There is no RPM/idle
+auto-downshift.
 
 ### `vise:manuals.input` — UI state / phone / forget car / mode
 
 ```json
 {"ui_open": true, "manual": true}
 {"phone_active": true, "manual": true}
+{"weapon_out": true, "manual": true}
 {"forget_car": true}
 {"manual": false}
 ```
 
 - `ui_open` is sent on change when the script's `game_ui_open()` changes (phone
-  open/call active or `MISC::_GET_PAUSE_STATE_FLAGS` true). While true, the
-  script ignores shift actions and resets raw B/X edges; the native side
-  includes it in the shared `ui_blocked` gate.
+  open/call active, weapon out, holding LB or a D-pad prompt direction, or
+  `MISC::_GET_PAUSE_STATE_FLAGS` true). While true, the script ignores shift
+  actions and resets raw B/X edges; the native side includes it in the shared
+  `ui_blocked` gate (releasing B/X back to the game, hiding the HUD). With
+  `pad_shift = dpad`, a D-pad direction has to be held ~0.25 s before the prompt
+  gate engages so quick D-pad taps still shift.
 - `phone_active` is sent on change when `vise.gameui.phone.is_open()` or
   `phone.call_state().is_on_call` changes. On true the native detour bypasses to
   stock automatic and `ui_blocked` releases B/X/hides the HUD; on false the
   native side disarms `manual_ready` before releasing the phone gate, clears the
   manual selection, and waits for a fresh gearbox snapshot to adopt the car's
   current gear before resuming manual.
+- `weapon_out` is sent on change when `WEAPON::IS_PED_ARMED(ped, 6)` on
+  `PLAYER::PLAYER_PED_ID` changes (any non-melee weapon out; gunfight detector).
+  It follows the exact same contract as `phone_active`: bypass clamping to stock
+  automatic, release B/X (so X can reload), hide the HUD, and on lowering the
+  weapon re-adopt the car's current gear before resuming manual.
 - `forget_car` clears the candidate/finder and selection so the current car can
   be re-identified (menu action **Re-identify car**).
 - `manual` can also be carried on input events as a mode request.
@@ -63,7 +78,9 @@ in the tick.
 ### `vise:manuals.settings` — load, change, and 5 s heartbeat
 
 ```json
-{"enabled": true, "manual": false, "over_rev": 115}
+{"enabled": true, "manual": false, "over_rev": 115,
+ "roll_speed_mps": 0.22352, "moving_speed_mps": 0.44704,
+ "brake_threshold_percent": 75, "brake_throttle_percent": 25}
 {"dry_run": true}
 {"manual": true}
 ```
@@ -71,9 +88,16 @@ in the tick.
 | Key | Type | Meaning |
 | :--- | :--- | :--- |
 | `enabled` | bool | Master switch; off = pure pass-through |
-| `manual` | bool | Manual or automatic (automatic/disabled/faulted/phone bypass the detour; repeated heartbeat values do not reset the selection) |
+| `manual` | bool | Manual or automatic (automatic/disabled/faulted/phone/weapon out bypass the detour; repeated heartbeat values do not reset the selection) |
 | `over_rev` | number 100..200 | Legacy, ignored (clamped by the plugin; the game's limiter decides) |
 | `dry_run` | bool | Identify and report, never write (menu-only one-shot, not saved) |
+| `roll_speed_mps` | number 0.1..15.0 | Near-stop roll-to-1st speed in m/s; Luau sends `roll_speed_mph * 0.44704` |
+| `moving_speed_mps` | number 0.2..25.0 | Re-arm speed in m/s (clamped to > roll + 0.05); Luau sends `moving_speed_mph * 0.44704` |
+| `brake_threshold_percent` | number 0..100 | LT threshold for the near-stop roll (`/100`; 100 disables it) |
+| `brake_throttle_percent` | number 0..100 | Max RT while the near-stop roll can trigger (`/100`) |
+
+The removed `stall_idle_percent` key is ignored if an older payload or saved
+settings file still carries it.
 
 Keys not in a payload are left as they are, so the Luau side can send a single
 change. The old `reverse` key was removed and is ignored if present. The script
@@ -85,7 +109,7 @@ seconds as a heartbeat.
 ### `vise:manuals.telemetry`
 
 Emitted at **10 Hz**, immediately after a refused shift, and immediately when
-`ui_blocked` changes.
+`ui_blocked`, `single_gear` or `in_vehicle` changes.
 
 ```json
 {
@@ -97,6 +121,8 @@ Emitted at **10 Hz**, immediately after a refused shift, and immediately when
   "enabled": true,
   "dry_run": false,
   "ui_blocked": false,
+  "weapon_out": false,
+  "single_gear": false,
   "gear": 3,
   "engaged": 2,
   "wanted": 2,
@@ -110,6 +136,7 @@ Emitted at **10 Hz**, immediately after a refused shift, and immediately when
   "ratio": 1.75,
   "speed": 24.6,
   "throttle": 0.34,
+  "brake": 0.0,
   "call_throttle": 0.33,
   "throttle_known": true,
   "refused": false,
@@ -124,7 +151,9 @@ Emitted at **10 Hz**, immediately after a refused shift, and immediately when
 | `valid` / `readable` | The last published snapshot passed the field checks / was readable |
 | `manual` | Native selector mode (true = manual, false = automatic) |
 | `enabled` / `dry_run` | Current switches |
-| `ui_blocked` | Pause/map/phone-or-call/VISE menu gate: hides the HUD and releases B/X |
+| `ui_blocked` | Pause/map/phone-or-call/weapon-out/VISE menu/shop-menu gate: hides the HUD and releases B/X |
+| `weapon_out` | Script reports a non-melee weapon out (`IS_PED_ARMED` flags 6): temporary stock automatic, like the phone |
+| `single_gear` | True for a one-forward-gear car: no clamp, HUD hidden, B/X released, skip shifts; treated as automatic |
 | `gear` | The driver's selected forward gear (−1 when automatic or none; never the reverse index) |
 | `engaged` / `wanted` | The box's own gears; `engaged != wanted` means a shift is under way |
 | `gears` / `reverse` / `min` / `max` / `first` | Gearbox index fields (from the snapshot; `reverse` is the game's reverse index, not selectable by the mod) |
@@ -132,29 +161,52 @@ Emitted at **10 Hz**, immediately after a refused shift, and immediately when
 | `ratio` | Ratio of the engaged gear |
 | `speed` | The player's vehicle speed, m/s |
 | `throttle` | Driver/pad RT sent from Luau, 0..1 |
+| `brake` | Driver/pad LT sent from Luau, 0..1 (near-stop roll brake gate) |
 | `call_throttle` | `xmm1` throttle passed into the player's gearbox update (`CT`), 0..1 |
 | `throttle_known` | Whether a pad RT reading arrived recently (`kThrottleStaleTicks`) |
 | `refused` / `reason` | A refusal in the last 0.9 s: `top` or `limit` (the legacy `over_rev`, `reverse_speed` and `no_reverse` names are gone) |
 
-In automatic mode, while the phone is open / on a call, or when the mod is
-disabled/faulted off, the detour bypasses all gearbox reads, so the
-snapshot-derived fields keep their previous values; `manual`, `in_vehicle`,
-`enabled`, `ui_blocked`, `throttle` and the mode fields still update. During a
-phone call `manual` stays true conceptually; `ui_blocked` is true and the
-snapshot updates resume when the phone ends and manual re-arms.
+In automatic mode, while the phone is open / on a call / a weapon is out, or
+when the mod is disabled/faulted off, the detour bypasses all gearbox reads, so
+the snapshot-derived fields keep their previous values; `manual`, `in_vehicle`,
+`enabled`, `ui_blocked`, `weapon_out`, `single_gear`, `throttle` and the mode
+fields still update. During a phone call or with a weapon out `manual` stays
+true conceptually; `ui_blocked` is true and the snapshot updates resume when
+the call ends / weapon is lowered and manual re-arms. For
+a one-gear car in manual, the detour still reads/publishes the snapshot (so
+`single_gear` can be determined) but never clamps it and the tick releases B/X,
+ignores shifts and hides the HUD. Telemetry flushes immediately when
+`ui_blocked` or `single_gear` changes.
+
+The script treats `telemetry.ui_blocked` (shop menus, VISE overlay, etc.) as an
+input block for shift detection as well: it drops the raw B/X edge, cancels any
+pending tap in `Controls:cancel`, and does not echo that back into the
+`ui_open` event; pause/map/phone state still travels through `ui_open` as
+described above.
+
+On foot the native tick skips the pause and shop-menu screen checks (B/X masking
+and the HUD are inactive there) and the script skips the weapon-out/pause native
+queries unless already open or in a vehicle; that keeps the on-foot tick light.
 
 The HUD only reads telemetry; it never calls a native (it runs on the render
-thread).
+thread). Separately, the Luau HUD callback hides the gear card while LB or any
+D-pad direction is held (cached from `vise.input.pad_is_down` on the tick) and
+for 0.5 s after release so the game's prompt/wheel rows and options finish
+animating out; the same hold also enters the script's `ui_open` prompt gate so
+B/X belong to those options (the input gate releases immediately on button
+release; only the card hide lingers).
 
-### `vise:manuals.raw_input` — every native tick
+### `vise:manuals.raw_input` — on B/X state changes
 
 ```json
 {"b_down": false, "b_just": false, "x_down": false, "x_just": false}
 ```
 
-Reads the real pad through VISE's XInput proxy export
+The native tick reads the real pad through VISE's XInput proxy export
 `vise_xinput_get_raw_state` (past the proxy's virtual pad and its suppress
 mask), so raw `B` and `X` edges still reach the script while the plugin has
-masked them from the game. The script prefers these values over
-`vise.input.pad_*`; if the proxy exports are unavailable, it falls back to the
-pad API.
+masked them from the game. It emits this event only on the first poll and when
+`B` or `X` changes (not every tick); the script keeps the last payload, so
+`b_down`/`x_down` stay current without a 60 Hz event stream. The script prefers
+these values over `vise.input.pad_*`; if the proxy exports are unavailable, it
+falls back to the pad API.

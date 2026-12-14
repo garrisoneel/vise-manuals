@@ -10,6 +10,11 @@ H.test("defaults are what the README says", function()
     H.eq(s.hud_corner, "br")
     H.eq(s.input_debug, false)
     H.eq(s.over_rev, 115)
+    H.eq(s.roll_speed_mph, 0.5)
+    H.eq(s.moving_speed_mph, 1.0)
+    H.eq(s.stall_idle_percent, nil) -- stall downshift was removed
+    H.eq(s.brake_threshold_percent, 75)
+    H.eq(s.brake_throttle_percent, 25)
     H.eq(s.reverse, nil)
 end)
 
@@ -96,6 +101,90 @@ H.test("storage that throws is not fatal", function()
     H.eq(Settings.load(nil).enabled, true)
 end)
 
+H.test("tuning values are sanitized, clamped and rounded", function()
+    local s = Settings.sanitize({
+        version = Settings.VERSION,
+        roll_speed_mph = 1.54,
+        moving_speed_mph = 3.27,
+        brake_threshold_percent = 27.4,
+        brake_throttle_percent = 33.5,
+        stall_idle_percent = 111.6, -- removed stall-downshift key is ignored
+    })
+    H.eq(s.roll_speed_mph, 1.5)
+    H.eq(s.moving_speed_mph, 3.3)
+    H.eq(s.brake_threshold_percent, 27)
+    H.eq(s.brake_throttle_percent, 34)
+    H.eq(s.stall_idle_percent, nil)
+
+    s = Settings.sanitize({
+        roll_speed_mph = 99,
+        moving_speed_mph = 99,
+        brake_threshold_percent = 500,
+        brake_throttle_percent = -4,
+    })
+    H.eq(s.roll_speed_mph, 15)
+    H.eq(s.moving_speed_mph, 30)
+    H.eq(s.brake_threshold_percent, 100)
+    H.eq(s.brake_throttle_percent, 0)
+
+    s = Settings.sanitize({
+        roll_speed_mph = 0 / 0,
+        moving_speed_mph = "fast",
+        brake_threshold_percent = "half",
+        brake_throttle_percent = 0 / 0,
+    })
+    H.eq(s.roll_speed_mph, 0.5)
+    H.eq(s.moving_speed_mph, 1.0)
+    H.eq(s.brake_threshold_percent, 75)
+    H.eq(s.brake_throttle_percent, 25)
+end)
+
+H.test("saved user tuning survives a load", function()
+    local s = Settings.sanitize({
+        version = Settings.VERSION,
+        roll_speed_mph = 0.5,
+        moving_speed_mph = 1,
+        brake_threshold_percent = 75,
+        brake_throttle_percent = 25,
+        stall_idle_percent = 125,
+    })
+    H.eq(s.roll_speed_mph, 0.5)
+    H.eq(s.moving_speed_mph, 1.0)
+    H.eq(s.brake_threshold_percent, 75)
+    H.eq(s.brake_throttle_percent, 25)
+    H.eq(s.stall_idle_percent, nil)
+end)
+
+H.test("re-arm speed always stays above the roll speed", function()
+    local s = Settings.sanitize({
+        roll_speed_mph = 8.0,
+        moving_speed_mph = 5.0,
+    })
+    H.eq(s.roll_speed_mph, 8.0)
+    H.eq(s.moving_speed_mph, 8.5)
+end)
+
+H.test("tuning actions cycle through their presets and wrap", function()
+    H.eq(Settings.next_roll_speed(0.5), 1.0)
+    H.eq(Settings.next_roll_speed(12.0), 0.5)
+    H.eq(Settings.next_roll_speed(0 / 0), 0.5)
+    H.eq(Settings.next_moving_speed(1.0), 1.5)
+    H.eq(Settings.next_moving_speed(15.0), 1.0)
+    H.eq(Settings.next_brake_threshold(75), 80)
+    H.eq(Settings.next_brake_threshold(100), 0)
+    H.eq(Settings.next_brake_throttle(25), 30)
+    H.eq(Settings.next_brake_throttle(100), 0)
+    H.eq(Settings.next_roll_speed(3.7), 4.0) -- hand-edited values advance to next preset
+    H.eq(Settings.next_stall_idle, nil) -- stall downshift was removed
+end)
+
+H.test("tuning labels show units", function()
+    H.eq(Settings.roll_speed_label(0.5), "0.5 mph")
+    H.eq(Settings.moving_speed_label(1.0), "1.0 mph")
+    H.eq(Settings.brake_threshold_label(75), "75% LT")
+    H.eq(Settings.brake_throttle_label(25), "25% RT")
+end)
+
 H.test("the native payload carries what the plugin acts on", function()
     local s = Settings.defaults()
     local payload = Settings.to_native(s, true)
@@ -105,6 +194,11 @@ H.test("the native payload carries what the plugin acts on", function()
     H.eq(payload.reverse, nil) -- reverse is gone; the game owns brake-to-reverse
     H.eq(payload.pad_shift, nil) -- the plugin never sees the interface settings
     H.eq(payload.input_debug, nil)
+    H.ok(math.abs(payload.roll_speed_mps - 0.5 * 0.44704) < 1e-9)
+    H.ok(math.abs(payload.moving_speed_mps - 1.0 * 0.44704) < 1e-9)
+    H.eq(payload.stall_idle_percent, nil)
+    H.eq(payload.brake_threshold_percent, 75)
+    H.eq(payload.brake_throttle_percent, 25)
 end)
 
 H.test("cycles wrap", function()

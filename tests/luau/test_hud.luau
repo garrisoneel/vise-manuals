@@ -36,6 +36,8 @@ H.test("the gear panel is hidden in auto and on foot", function()
         "the display setting hides the gear panel")
     H.not_ok(Hud.visible({ in_vehicle = true, manual = true, gear = 2, ui_blocked = true },
         settings), "pause/map/phone/VISE menus hide the gear panel")
+    H.not_ok(Hud.visible({ in_vehicle = true, manual = true, gear = 1, single_gear = true },
+        settings), "one-gear cars hide the gear panel and behave automatic")
     H.not_ok(Hud.visible(nil, settings))
 end)
 

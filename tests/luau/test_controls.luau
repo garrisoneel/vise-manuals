@@ -105,6 +105,13 @@ H.test("two taps are two shifts", function()
     H.eq(total, 2)
 end)
 
+H.test("cancel drops a held button without emitting a shift", function()
+    local c = Controls.new({ pad_shift = "b_x" })
+    c:update(0.0, { b_just = true, b_down = true })
+    c:cancel()
+    H.eq(#c:update(0.05, {}), 0)
+end)
+
 H.test("a held button does not leak into the next press", function()
     local c = Controls.new({ pad_shift = "b_x" })
     c:update(0.0, { b_just = true, b_down = true })

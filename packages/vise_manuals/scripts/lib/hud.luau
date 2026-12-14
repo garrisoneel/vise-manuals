@@ -49,7 +49,7 @@ function Hud.visible(telemetry, settings)
     if type(telemetry) ~= "table" then
         return false
     end
-    if telemetry.ui_blocked == true then
+    if telemetry.ui_blocked == true or telemetry.single_gear == true then
         return false
     end
     return telemetry.in_vehicle == true and telemetry.manual == true
@@ -135,25 +135,43 @@ function Hud.input_debug_lines(debug, telemetry)
     return { header, buttons, gear, raw, car }
 end
 
+local cached_font = nil
+local cached_measure_text = nil
+local cached_measure_font = nil
+local cached_measure_w = 0
+local cached_measure_h = 0
+
 local function gear_font(ui)
+    if cached_font ~= nil then
+        return cached_font
+    end
     if not ui or type(ui.load_font) ~= "function" then
         return nil
     end
     local ok, font = pcall(ui.load_font, GEAR_FONT_PATH, GEAR_FONT_SIZE)
     if ok and font then
+        cached_font = font
         return font
     end
     return nil
 end
 
 local function measure(ui, text, font)
+    if text == cached_measure_text and font == cached_measure_font then
+        return cached_measure_w, cached_measure_h
+    end
+    local width, height = #text * 10, 18
     if ui and type(ui.measure_text) == "function" then
-        local ok, width, height = pcall(ui.measure_text, text, font)
-        if ok and type(width) == "number" and type(height) == "number" then
-            return width, height
+        local ok, w, h = pcall(ui.measure_text, text, font)
+        if ok and type(w) == "number" and type(h) == "number" then
+            width, height = w, h
         end
     end
-    return #text * 10, 18
+    cached_measure_text = text
+    cached_measure_font = font
+    cached_measure_w = width
+    cached_measure_h = height
+    return width, height
 end
 
 function Hud.draw(ui, telemetry, settings, viewport_w, viewport_h)

@@ -11,6 +11,9 @@ ctest --test-dir native/build-linux --output-on-failure
 # Luau pure suites (needs the standalone luau CLI)
 cd tests/luau && luau run_all.luau
 # or: ./tools/check-luau.sh
+# Without the CLI, the suites can also be loaded through VISE's
+# `vise-offline-demo.exe --watch <dir>` (copies of the suites under lib/,
+# requiring the pure modules by name); current result: 42 passed, 0 failed.
 ```
 
 ```powershell
@@ -18,7 +21,7 @@ cd tests/luau && luau run_all.luau
 .\tools\build-windows.ps1 -ViseSdk "$HOME\gta\vise-0.5.2-release\sdk\include"
 # -> packages\vise_manuals\plugins\vise-manuals.asi
 
-# run the native logic tests (current build: 382 checks, 0 failed)
+# run the native logic tests (current build: 411 checks, 0 failed)
 .\native\build\Release\manuals_logic_tests.exe
 ```
 
@@ -130,28 +133,67 @@ Checks, in order of importance:
 7. **Changing cars resets the gear.** While in manual, exit and enter another
    car (even one moving in 3rd): the new car starts in 1st / its lowest allowed
    forward gear.
-8. **Complete stop rolls to 1st; LT reverse is stock.** Drive in 3rd–6th and
-   brake to a complete stop: the gear card rolls to 1st. Hold LT: the car backs
-   up through the game's own reverse path. While moving, LT is still only a
-   brake. Tapping up while stopped should hold the chosen gear until you move
-   again and stop once more.
+8. **Near-stop rolls to 1st while braking; LT reverse is stock.** Drive in
+   2nd–6th above the re-arm speed (default 1.0 mph), then brake to a crawl:
+   once the car is at/below the roll speed (default 0.5 mph) while LT is past
+   the brake threshold (default 75% LT) and RT is at or below 25%, the gear card
+   rolls straight to 1st so the car can actually reach a full stop. Coasting at
+   a crawl without braking (or with RT pressed) should keep the current gear,
+   and pressing the brake at the crawl should then roll to 1st. Hold LT: the
+   car backs up through the game's own reverse path. While moving, LT is still
+   only a brake. Tapping up while stopped/creeping should hold the chosen gear
+   until you move above the re-arm speed and slow again. There is no RPM/idle
+   stall downshift anymore; telemetry/log has `rpm`/`brake` but no `idle_rpm`.
+   **Tuning:** in F4 -> Extensions -> VISE Manuals cycle `Near-stop roll`,
+   `Re-arm above`, `Roll brake` and `Roll max throttle` (values apply
+   immediately and are saved); setting `Roll brake` to 100% disables the roll.
+   If the roll triggers too early or too late, adjust `Near-stop roll` and/or
+   `Roll brake`.
 9. **Phone/call temporarily uses automatic.** In manual on the highway (say 6th),
    open the phone or start a call: the HUD hides, B/X are released (B can end the
    call), and the car shifts automatically while on the phone. End the phone/call:
    the card returns in manual, holding whatever gear the car is in now (e.g. 1st
    at a stoplight, 6th still on the highway).
-10. **Traffic and other cars are normal.** No traffic car should ever hold a
+10. **Gun out temporarily uses automatic.** In manual in a car (or on foot then
+    entering a car), draw a gun: the HUD hides, X reloads again (and B is not
+    captured), and the car shifts automatically while the gun is out. Lower the
+    weapon: manual resumes in whatever gear the car is in now. Pulling out a
+    melee weapon should not trigger this; telemetry shows `weapon_out`.
+11. **Traffic and other cars are normal.** No traffic car should ever hold a
     gear; automatic traffic shifts normally.
-11. **Electric/no-gear vehicles** are left alone (`gears` in telemetry, and no
+12. **One-gear vehicles behave as automatic.** In a car with only one forward
+    gear (telemetry `single_gear: true`, e.g. `gears` minus `first` <= 1), even
+    with manual selected: no HUD card, B/X are released to the game (no capture,
+    no shifting), shifts do nothing, and the stock transmission drives normally.
+    Switching to a multi-gear car resumes manual in 1st.
+13. **Electric/no-gear vehicles** are left alone (`gears` in telemetry, and no
     writes in the log).
-12. **On foot nothing changes**, and no shift taps are taken while walking.
-13. **B/X and menus.** While driving manual, B/X taps shift and do not trigger
+14. **On foot nothing changes**, and no shift taps are taken while walking.
+15. **B/X and menus.** While driving manual, B/X taps shift and do not trigger
     the game's own car actions. Open pause, map, phone and the VISE menu: B/X
     work in those menus and release back to the game; closing the menu does not
     cause a shift. The gear card hides while any of those menus/calls is open.
-14. **HUD.** Manual in a car shows only the gear number in the deep-purple/pink
-    glass card; auto and on foot hide it. `Input debug` (menu toggle, off by
-    default) shows the diagnostic strip when needed (`CT` should track `RT`).
+16. **Shop menus.** Drive manual into a Pay 'n' Spray / auto shop / mod shop and
+    open its menu: the HUD hides, B/X navigate the shop normally (no button
+    capture, no gear shifts, no shift on close), and once the shop menu closes
+    the HUD returns in manual with the same selection.
+17. **HUD and D-pad/LB prompts.** Manual in a car shows only the gear number in
+    the deep-purple/pink glass card; auto, on foot, one-gear cars and gun-out
+    hide it. Hold LB or **any D-pad direction** in the car: the gear card hides
+    while held and stays hidden for ~0.5 s after release (until the game's
+    prompt/wheel rows finish animating out), then returns. B/X are released to
+    the game while the prompt/options are held (for example a mission option
+    like autotrigger should be selectable with X/B; no gear shift should happen
+    on release); normal B/X driving input returns with the button. With
+    `pad_shift = dpad`, a quick D-pad up/down tap still shifts; holding past
+    ~0.25 s enters the prompt gate. `Input debug` (menu toggle, off by default)
+    shows the diagnostic strip when needed (`CT` should track `RT`).
+18. **FPS sanity check.** Compare standing on foot in auto, manual, and with
+    the `vise_manuals` package removed/disabled (still running VISE). On foot in
+    manual the detour now returns every traffic gearbox before reading memory
+    and the tick skips pause/shop/weapon/pad-axis work, so this package should
+    cost near zero there; if FPS stays low with the package disabled, the cost
+    is VISE itself or another mod.
 
 ### 3. Leaving the car
 
@@ -176,9 +218,10 @@ gear.
   faulted; at 8 faults the mod turns itself off for the session.
 - `vise-manuals: manual mode` / `vise-manuals: automatic mode (pass-through)`
   — real mode changes received from the script.
-- `vise-manuals: phone/call ended; resuming manual in the current gear` — the
-  phone gate cleared while in a car in manual; the plugin is waiting for a fresh
-  snapshot before re-arming the clamp.
+- `vise-manuals: phone/call/weapon ended; resuming manual in the current gear`
+  — the temporary-auto gate (phone/call or weapon lowered) cleared while in a car
+  in manual; the plugin is waiting for a fresh snapshot before re-arming the
+  clamp.
 - A crash: nothing in the detour allocates or calls out, so first check another
   plugin hooking the same function, then whether the game build matches 1.0.2.1.
 - Any doubt: `VISE_MANUALS_DRY_RUN=1` reproduces the read-only behaviour without

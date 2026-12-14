@@ -44,12 +44,18 @@ Only **your** car is touched. Traffic drives as normal.
 | **RT** | Throttle. In reverse it drives backwards |
 
 - **Reverse is the game's own path.** There is no reverse setting or selectable
-  R gear: the car rolls back to 1st when it comes to a complete stop, then
-  holding LT puts it in reverse as in the base game.
-- **Complete stop → 1st.** In manual, braking from any forward gear to a full
-  stop automatically selects the lowest forward gear (normally 1st), so reverse
-  and launches work naturally. Shifting up while stationary is respected until
-  the car moves again.
+  R gear: braking to a near-stop rolls the selection back to 1st, then holding
+  LT puts it in reverse as in the base game.
+- **Near-stop → 1st, only while braking.** Holding 2nd/3rd in manual keeps the
+  engine coupled and usually prevents an exact 0 m/s stop, so once a moving car
+  (above the re-arm speed, default 1.0 mph) slows to near-stop (default 0.5 mph)
+  while braking (LT past 75%, RT at or below 25%), the selection rolls straight
+  back to the lowest forward gear (normally 1st). Coasting or accelerating at a
+  crawl leaves the gear alone. 1st then handles the actual stop and the stock LT
+  reverse; shifting up while stationary/creeping is respected until the car
+  moves above the re-arm speed again. Roll speed, re-arm speed, brake threshold
+  and max throttle are tunable in the menu. There is no separate RPM/idle
+  stall-downshift logic.
 - A downshift is always accepted; the game's own rev limiter decides what
   happens (there is no mod-side over-rev block). Downshifting at the lowest
   forward gear does nothing; R is never selected by the mod.
@@ -57,11 +63,17 @@ Only **your** car is touched. Traffic drives as normal.
   held.
 - Changing cars while in manual resets the selection to the new car's lowest
   forward gear (normally 1st).
-- **Phone/calls temporarily use automatic.** While the phone is open or a call is
-  active, the gearbox hook passes through to the stock automatic transmission and
-  B/X are released (so B can end calls, etc.). When the phone/call ends, manual
+- **Phone/calls and having a gun out temporarily use automatic.** While the
+  phone is open, a call is active, or a non-melee weapon is out (gunfight
+  detector), the gearbox hook passes through to the stock automatic
+  transmission, B/X are released (so B can end calls, X can reload, etc.) and
+  the HUD hides. When the phone/call ends or the weapon is lowered, manual
   resumes in whatever gear the car is currently in (e.g. 1st at a stoplight, 6th
-  on the highway), not the old pre-call selection.
+  on the highway), not the old pre-hold selection.
+- **One-gear vehicles behave as automatic.** If a car only has one forward gear
+  (`count - first <= 1`), the mod does not clamp it, hides the gear card,
+  releases B/X back to the game and ignores shifts; the stock transmission just
+  drives it.
 - Electric cars and anything without gears are left alone.
 - On foot nothing changes; the mod only acts while you are sitting in a vehicle.
 - Automatic is a pure pass-through: the gearbox hook reads and writes nothing in
@@ -70,14 +82,20 @@ Only **your** car is touched. Traffic drives as normal.
 While driving manual, B and X are masked from the game through VISE's xinput
 bridge so taps do not trigger the game's own car actions; the mod still reads
 them through the raw-state export, so the B+X mode combo works. In the pause
-menu, phone, map and VISE menus they are released and menu presses do not
-shift. If you prefer the D-pad or keyboard, use the `pad_shift` setting below.
+menu, phone, map, VISE menus and shop menus (Pay 'n' Spray / auto shop), and
+while holding **LB** or **any D-pad direction** (prompt/wheel options that use
+B/X), they are released and those presses do not shift. With `pad_shift = dpad`
+a quick D-pad tap still shifts; holding past ~0.25 s takes over as a prompt
+hold. If you prefer the D-pad or keyboard, use the `pad_shift` setting below.
 
 The HUD is a compact GTA VI-inspired dark purple glass card with a pink/lilac
 accent that shows only the selected gear number, and only while driving manual
-in a car. It is hidden in automatic, on foot, and whenever the pause menu, map,
-phone/call or VISE menus are open (the same gate that releases B/X back to the
-game).
+in a car. It is hidden in automatic, on foot, with a weapon out, while holding
+**LB** or **any D-pad direction** (whose on-screen button prompts/options sit in
+the same corner) and for **0.5 s after releasing** so the card waits for the
+game's prompt/wheel rows to finish animating out, and whenever the pause menu,
+map, phone/call, VISE menus or shop menus (Pay 'n' Spray / auto shop / mod shop)
+are open — the same gate that releases B/X back to the game.
 
 ## Settings
 
@@ -93,6 +111,16 @@ is a stored setting):
 | `hud` | on | Gear-number card while driving manual (hidden in automatic, on foot and behind game/VISE menus) |
 | `hud_corner` | `br` | `br`, `bl`, `tr`, `tl` |
 | `input_debug` | off | Top-left diagnostic strip for testing (off by default; toggle in the menu) |
+| `roll_speed_mph` | `0.5` | Near-stop roll to 1st speed while braking, mph (0.5..15.0; menu presets) |
+| `moving_speed_mph` | `1.0` | Speed above which the near-stop roll re-arms, mph (1.0..30.0, at least roll + 0.5) |
+| `brake_threshold_percent` | `75` | How far LT must be held for the near-stop roll (0..100; 100 disables it) |
+| `brake_throttle_percent` | `25` | Max RT allowed while the near-stop roll runs (0..100) |
+
+The four near-stop tuning values are cycle actions in the VISE menu (click to
+step through presets: `Near-stop roll`, `Re-arm above`, `Roll brake`,
+`Roll max throttle`). They are also plain numbers in the saved settings, so any
+value inside the clamped ranges can be hand-edited. Removed: `stall_idle_percent`
+(old stall-downshift key) is ignored if still present in saved settings.
 
 Legacy/removed: `over_rev` is still accepted in saved settings/native payloads
 for compatibility but ignored; the game's limiter decides. The old `reverse`
@@ -137,7 +165,7 @@ a version string. For the flat tree it rewrites `require("@/...")` to
 ## Build
 
 The `.asi` is Windows x64 (VISE hooks are Windows-only). The logic tests build
-anywhere. The current build passes **382 host checks** (`0 failed`) and loads in
+anywhere. The current build passes **411 host checks** (`0 failed`) and loads in
 the offline SDK host.
 
 ```powershell
@@ -159,23 +187,31 @@ cmake --build native/build-linux && ctest --test-dir native/build-linux --output
 
 ## Status
 
-- **Version 1.1.0.** In game, the exact player vehicle → gearbox link works and
-  manual gear holding works through the game's own gearbox update. Automatic,
-  disabled, faulted and phone/call states are a pure pass-through, so player and
-  traffic transmissions stay stock. See
+- **Version 1.2.0.** One-gear automatic, shop-menu gate, braking-only tunable
+  near-stop roll, weapon-out temporary automatic, LB/D-pad prompt HUD hiding
+  and B/X release, and reduced tick/detour overhead (large FPS improvement in
+  game). In game, the exact player vehicle → gearbox link works and manual gear
+  holding works through the game's own gearbox update. Automatic, disabled,
+  faulted and temporary-auto (phone/call/weapon out) states are a pure
+  pass-through, so player and traffic transmissions stay stock. See
   [`docs/current-state.md`](docs/current-state.md) for the verified address
-  chain, the exact hook ABI, HUD/UI gating, phone/call handling and what is still
-  open.
+  chain, the exact hook ABI, HUD/UI gating, phone/call/weapon handling and what
+  is still open.
 - The gearbox mechanism and gear-selection logic are covered by host tests
   (`native/tests/`). In-game fields, the hook target and the gearbox pointer
   chain are guarded and validated before any write; if the build, hook bytes or
   gearbox fields do not look right, the plugin logs why and does nothing.
-- Manual rolls back to 1st at a complete stop and uses the game's stock
-  brake-to-reverse path; phone/call use temporarily passes through to stock
-  automatic then resumes manual in the current gear.
-- The Luau pure suites live in `tests/luau/` and require the standalone `luau`
-  CLI; the build machine did not have it, so native host checks were run
-  instead.
+- Manual rolls to 1st at near-stop speed while braking (because holding 2nd/3rd
+  prevents a full stop in most cars), with tunable roll/re-arm speeds and
+  brake/throttle gates, then uses the game's stock brake-to-reverse path;
+  phone/call and weapon-out temporarily pass through to stock automatic then
+  resume manual in the current gear.
+- One-gear cars are treated as automatic: no clamp, no HUD card, no B/X
+  interception.
+- The Luau pure suites live in `tests/luau/`. The standalone `luau` CLI is not
+  installed on the build machine; the suites were run through VISE's offline
+  Luau host instead (42 passed, 0 failed). Native host checks: 411 passed, 0
+  failed.
 
 See `SPEC.md` for the mechanism, `docs/current-state.md` for the verified
 current state and `docs/testing.md` for the in-game checklist.

@@ -1,9 +1,13 @@
 # Current state — working exact gearbox link and manual control
 
-_Release 1.1.0. Verified in game: build 1.0.2.1, VISE 0.5.2 layer._
+_Release 1.2.0 (verified in game: build 1.0.2.1, VISE 0.5.2 layer; builds on
+the 1.1.0 exact link, manual holding and phone/call resume, and adds one-gear
+automatic, shop-menu gate, braking-only tunable near-stop roll, weapon-out
+temporary automatic, LB/any-D-pad prompt gating with 0.5 s HUD linger and the
+tick/detour overhead reductions; the in-game FPS improvement was confirmed)._
 
-Current installed `.asi` SHA-256:
-`7D307A1F25D0E057A20B7B7565D09A02489627F93588CA840A685FD53D285FD1`
+Release source `.asi` SHA-256 (also the installed layer hash):
+`B8F067C12F1E30765A46DE5DFDFA4553E67832D4090FC3CE7785569B52918D44`
 (it will change whenever the native plugin is rebuilt).
 
 The exact player-vehicle → gearbox link is working in game. Manual gear holding
@@ -23,34 +27,79 @@ pass-through.
   the game's own gearbox update does the shift, clutch, torque cut and limiter.
   No over-rev blocking: a downshift is always accepted and the game's limiter
   decides what happens. Downshifting at the lowest forward gear does nothing.
-- **Complete stop rolls to 1st:** after moving above `0.25 m/s`, braking to a
-  complete stop (`<= 0.05 m/s`) automatically selects the lowest forward gear
-  (normally 1st) once, so the game's own LT brake-to-reverse works from any
-  gear. Shifting up while stopped is not overridden until the car moves again.
+- **Near-stop rolls to 1st while braking:** holding 2nd/3rd in manual keeps the
+  engine coupled and in most cars prevents an exact 0 m/s stop, so once a moving
+  car (above the re-arm speed, default 1.0 mph / 0.447 m/s) slows to near-stop
+  (at/below the roll speed, default 0.5 mph / 0.224 m/s) **while braking**
+  (LT > 75%, RT <= 25%, live pad input), the selection rolls straight to the
+  lowest forward gear (normally 1st) once. Coasting at a crawl or braking later
+  still triggers when the brake gate is met; 1st then reaches the actual stop
+  and the game's own LT brake-to-reverse works from any gear. Shifting up while
+  stopped/creeping is not overridden until the car moves above the re-arm speed
+  again. All four inputs are tunable in the menu/saved settings
+  (`roll_speed_mph`, `moving_speed_mph`, `brake_threshold_percent`,
+  `brake_throttle_percent`; brake 100% disables the roll). There is no separate
+  RPM/idle stall auto-downshift anymore (`approaching_stall`, `Snapshot::idle`,
+  `stall_idle_percent` and telemetry `idle_rpm` are removed; the old saved
+  `stall_idle_percent` key is ignored).
 - **Reverse is the game's path only:** the reverse setting/action was removed;
   the mod never selects R. Stopping in 1st and holding LT backs up as in stock.
-- **Phone/calls temporarily revert to stock automatic:** while the phone is open
-  or a call is active, the detour bypasses completely, B/X are released and the
-  HUD hides. When the phone/call ends, manual resumes in whatever gear the car
-  is currently in (1st at a stoplight, 6th on the highway), not the pre-call
-  selection.
+- **Phone/calls and weapon out temporarily revert to stock automatic:** while
+  the phone is open, a call is active, or a non-melee weapon is out
+  (gunfight detector via `WEAPON::IS_PED_ARMED(ped, 6)`), the detour bypasses
+  completely, B/X are released (X reloads, B ends calls) and the HUD hides. When
+  the phone/call ends or the weapon is lowered, `manual_ready` is disarmed
+  before releasing the gate, the old selection is cleared, and manual resumes in
+  whatever gear the car is currently in (1st at a stoplight, 6th on the
+  highway), not the pre-hold selection.
 - **Automatic is untouched:** in automatic mode, when the mod is disabled or
-  faulted off, or while on the phone, the detour calls the original update
-  immediately without reading or writing any gearbox state. Traffic is never
-  touched.
+  faulted off, or during temporary auto (phone, call or weapon out), the detour
+  calls the original update immediately without reading or writing any gearbox
+  state. Traffic is never touched.
+- **One-gear cars behave as automatic:** when the linked gearbox has only one
+  forward gear (`count - first <= 1`, including a no-reverse count-1 layout),
+  the detour never clamps it, shifts are ignored, stop roll-to-first is skipped,
+  the B/X mask is released and telemetry reports `single_gear: true` so the HUD
+  hides. The stock transmission drives it; moving back to a multi-gear car
+  resumes manual with the normal car-change reset to first.
 - **Car changes reset the gear:** changing cars while in manual clears the
   selection and starts the new car in its lowest forward gear (normally 1st;
   mission/script gear caps still win). It waits for a fresh snapshot from the
   new car's gearbox before applying it.
-- **B/X suppression:** while driving manual (and not on the phone), B and X are
-  masked from the game through VISE's xinput bridge; in pause/phone/call/map/
-  VISE menus they are released and menu presses are ignored by the shift logic.
-- **HUD:** hidden in automatic, on foot, and whenever the B/X passthrough UI
-  gate is active (pause menu, map, phone/call, VISE overlay menu). In manual
-  driving it is a compact GTA VI-inspired deep-purple glass card with a
-  pink/lilac accent showing only the selected gear number. Input debugging is a
-  menu toggle, off by default. The gear number uses the bundled
-  `Roboto-Medium.ttf` (falls back to the overlay font if unavailable).
+- **B/X suppression:** while driving manual (and not in temporary auto:
+  phone/call/weapon out), B and X are masked from the game through VISE's xinput
+  bridge; in pause/phone/call/weapon-out/map/VISE menus, shop menus
+  (Pay 'n' Spray / auto shop / mod shop) and while holding **LB** or **any
+  D-pad direction** (prompt/wheel options that use B/X) they are released and
+  those presses are ignored by the shift logic. With `pad_shift = dpad`, quick
+  D-pad taps shift and only a hold past 0.25 s enters the prompt gate.
+- **Shop-menu gate:** the tick reads the HUD screen table
+  (`image_base + 0x0999ABD8`, manager `+0x20` entries / `+0x28` count, 16-byte
+  sorted entries) and checks `ShopMenu = 0x4CE02008` visibility
+  (`vtable+0x28 == image_base + 0x04DF8430`, `+0x3A == 2`, `+0x38 == 0`,
+  `+0x34` visibility bits `(vis & 2) || !(vis & 1)`) under SEH +
+  `VirtualQuery` guards. Visible ShopMenu sets `ui_blocked`: B/X released, HUD
+  hidden, script drops raw edges/cancels pending taps.
+- **HUD:** hidden in automatic, on foot, one-gear cars, with a weapon out,
+  while **LB** or **any D-pad direction** is held and for 0.5 s after release
+  (so the game's button-prompt/wheel rows and options finish animating out
+  before the card returns), and whenever the shared UI gate is active (pause
+  menu, map, phone/call, VISE overlay menu, shop menus). In manual driving it is
+  a compact GTA VI-inspired
+  deep-purple glass card with a pink/lilac accent showing only the selected gear
+  number. Input debugging is a menu toggle, off by default. The gear number uses
+  the bundled `Roboto-Medium.ttf` (falls back to the overlay font if
+  unavailable).
+- **Performance / tick cost:** in manual with an exact link, the detour returns
+  every traffic gearbox before reading memory; on foot with no exact link it
+  returns before reading too. On foot the native tick skips the pause native and
+  shop-menu check (direct SEH-guarded reads in vehicle, no per-pointer
+  `VirtualQuery`). Raw B/X events only fire on state changes; throttle/brake
+  events only in a vehicle, on changes plus a 10 Hz keepalive; weapon/pause
+  native queries and pad-axis reads are skipped on foot; telemetry flushes
+  immediately on `in_vehicle` changes; the HUD callback returns before querying
+  the viewport when nothing is drawn and caches the font/measurement; the menu
+  bridge polls at 10 Hz.
 
 ## Exact vehicle → gearbox chain (build 1.0.2.1)
 
@@ -117,28 +166,36 @@ gear at the redline. The signature above fixes that; `CT` in telemetry is now
 
 ## Per-update behavior
 
-- Automatic / disabled / faulted off / phone active: return `original(...)`
-  immediately; no gearbox read or write. Manual selection is armed only when
-  `manual_ready` is true.
-- Manual: only the exact gearbox pointer matches. Read a snapshot, clamp
-  `+0xdc` (lowest allowed) and `+0xd8` (highest allowed) to the selected forward
-  gear (with the reverse index allowed while held in 1st so stock LT reverse
-  works), call `original(...)`, restore the saved range. Only those two fields
-  are ever written. A complete stop rolls the selection to the lowest forward
-  gear once; `manual_ready` disarms across phone/mode/car transitions until a
+- Automatic / disabled / faulted off / temporary auto (phone, call or weapon
+  out): return `original(...)` immediately; no gearbox read or write. Manual
+  selection is armed only when `manual_ready` is true.
+- Manual: only the exact gearbox pointer matches. Read a snapshot; if it has
+  `has_single_forward_gear` (`count - first <= 1`) skip clamping and let stock
+  automatic drive. Otherwise clamp `+0xdc` (lowest allowed) and `+0xd8` (highest
+  allowed) to the selected forward gear (with the reverse index allowed while
+  held in 1st so stock LT reverse works), call `original(...)`, restore the
+  saved range. Only those two fields are ever written. The braking-only
+  near-stop roll to the lowest forward gear handles slowing to a stop;
+  `manual_ready` disarms across phone/mode/car/single-gear transitions until a
   fresh snapshot is adopted.
 
-## Phone / call flow
+## Phone / call / weapon-out flow
 
 - Script checks `vise.gameui.phone.is_open()` and
   `call_state().is_on_call`; on change it emits `{phone_active=..., manual=...}`
   (plus `ui_open` for the shared UI gate).
-- Native on `phone_active: true`: `manual_ready=false`, `phone_active=true`;
-  detour bypasses (stock automatic), `ui_blocked` hides HUD/releases B/X.
-- Native on `phone_active: false`: `manual_ready=false` **before** clearing
-  `phone_active`; tick clears selection and waits for a snapshot with a higher
-  sequence number, then adopts the current engaged gear and re-arms
-  `manual_ready`. A car change during the call keeps its force-first rule.
+- Script checks `WEAPON::IS_PED_ARMED(PLAYER::PLAYER_PED_ID, 6)` (non-melee
+  weapon out); on change it emits `{weapon_out=..., manual=...}` (plus
+  `ui_open`). Both flags share the tick's `stock_auto = phone_active ||
+  weapon_out` path.
+- Native on either flag true: `manual_ready=false` before setting it; detour
+  bypasses (stock automatic), `ui_blocked` hides HUD/releases B/X, and shifts
+  and the near-stop roll are skipped.
+- Native on either flag false: `manual_ready=false` **before** clearing it;
+  tick clears selection on the falling edge of `stock_auto` and waits for a
+  snapshot with a higher sequence number, then adopts the current engaged gear
+  and re-arms `manual_ready`. A car change during temporary auto keeps its
+  force-first rule. Telemetry includes `weapon_out`.
 
 ## Log lines to check
 
@@ -151,6 +208,24 @@ gear at the redline. The signature above fixes that; `CT` in telemetry is now
 
 ## Still open / next
 
+- In-game check of the one-gear automatic behavior (HUD hidden, B/X released,
+  no clamp; switch back to a multi-gear car resumes manual in 1st).
+- In-game check of the shop-menu gate in Pay 'n' Spray / auto shop / mod shop:
+  HUD hidden, B/X navigate the menu, no shifts, manual resumes on close.
+- In-game check of the braking-only near-stop roll from 2nd/3rd with the tuned
+  defaults (0.5 mph roll, 1.0 mph re-arm, 75% LT, 25% RT) and the four menu
+  actions; coasting below 0.5 mph without braking should keep the current gear,
+  then pressing LT at a crawl should roll to 1st.
+- In-game check of weapon-out temporary automatic: pull a gun out in manual (and
+  in a car): HUD hides, X reloads, stock automatic drives; holster and manual
+  resumes in the current gear. Melee weapons should not trigger it.
+- In-game check that holding LB or any D-pad direction hides the gear card,
+  releases B/X so prompt/option screens (e.g. mission autotrigger option) can
+  use X/B, and returns to manual with no shift on release.
+- FPS check after the tick/detour reductions (especially on foot): if FPS is
+  still lower with `vise_manuals` in auto/unloaded, the remaining cost is VISE
+  itself or another mod rather than this package.
 - Adding more gear info to the HUD later if wanted.
-- Luau test suites exist in `tests/luau/` but need the standalone `luau` CLI
-  (not installed on the build machine). Native checks currently: 382.
+- Luau test suites live in `tests/luau/`. The standalone `luau` CLI is not
+  installed on the build machine; running them through VISE's offline Luau host
+  gives 42 passed, 0 failed. Native checks currently: 411 passed, 0 failed.

@@ -46,12 +46,17 @@ packages/vise_manuals/
 **Thread rules.** The detour runs on whichever game thread calls the gearbox
 update, outside VISE's fault guard. It therefore:
 
-- reads the gearbox only in manual mode (not on the phone), and writes only
-  `+0xdc`/`+0xd8` around the original call (restoring them afterwards);
-  automatic/disabled/faulted/phone states return the original call immediately
-  without touching gearbox state;
+- reads the gearbox only in manual mode (not in temporary auto: phone/call or
+  weapon out), and writes only `+0xdc`/`+0xd8` around the original call
+  (restoring them afterwards); automatic/disabled/faulted/phone/weapon-out
+  states return the original call immediately without touching gearbox state;
+  with an exact link every traffic gearbox returns before any read, and on foot
+  (no exact link) the detour returns without reading as well; a linked one-gear
+  gearbox
+  (`has_single_forward_gear`: `count - first <= 1`) is read/published so the tick
+  can recognise it but is never clamped;
 - clamps only while `manual_ready` is armed by the tick (initialised current
-  selection and no pending fresh-snapshot transition);
+  selection, not a one-gear car, and no pending fresh-snapshot transition);
 - uses only `g_original`, the plugin's atomics and the guarded gearbox read;
 - never calls a native, never logs, never builds a string;
 - publishes its snapshot through a seqlock (single writer) that the tick reads.
@@ -60,8 +65,16 @@ Everything else — native calls (`PLAYER_PED_ID`,
 `IS_PED_SITTING_IN_ANY_VEHICLE`, `IS_PED_ON_FOOT`, `GET_ENTITY_SPEED`,
 `GET_VEHICLE_PED_IS_USING`, `MISC::_GET_PAUSE_STATE_FLAGS`), the exact link
 resolver/getter (`0x004372D0` / RVA `0x5056860`), logging, telemetry, the event
-bus and the `ui_blocked` gate (`paused || ui_open || host.is_menu_open()`) —
-happens in the tick, which VISE runs on the script thread.
+bus and the `ui_blocked` gate (`paused || ui_open || phone_active ||
+weapon_out || host.is_menu_open() || shop_menu_open`) — happens in the tick,
+which VISE runs on the script thread. `shop_menu_open` is read only while in a
+vehicle as direct SEH-guarded reads of the game's HUD screen table
+(`image_base + 0x0999ABD8` manager -> `+0x20` sorted 16-byte entries / `+0x28`
+count) looking up `ShopMenu = 0x4CE02008` and matching the game's screen-state
+getter (`vtable+0x28 == image_base + 0x04DF8430`) and state byte/visibility
+rules; it needs no game function call, no per-pointer `VirtualQuery`, and
+tolerates bad/freed pointers via the SEH guard. On foot the tick also skips the
+pause native and shop-menu read entirely (mask/HUD are inactive there).
 
 **Why a hook and not a native.** `VEHICLE::_SET_VEHICLE_MAXIMUM_AND_MINIMUM_GEAR`
 writes a vehicle ECS component, not the clamp the gearbox update reads, and a
@@ -72,15 +85,22 @@ duration of the update, which the detour gives for free.
 trickery: the reference's clutch wrote the gearbox's drive state after the update
 to cut torque to the wheels, and that is the single riskiest write in the whole
 design. LT stays a brake; reverse is only the game's own path (no reverse
-setting or selectable R gear), triggered after a complete stop rolls manual back
-to 1st. Nothing but the two clamp fields is ever written to the gearbox.
+setting or selectable R gear), triggered by the braking-only near-stop roll
+moving manual back to 1st. Nothing but the two clamp fields is ever written to
+the gearbox.
 
 ## The Luau half
 
 - `main.luau` polls VISE's input (`vise.input.pad_*`, which sees `vise-mnk`'s
   virtual pad for keyboard players), prefers raw B/X values from the native
   proxy bridge while masked, turns taps into events, keeps the settings in
-  `vise.storage` and draws the display from telemetry.
+  `vise.storage` and draws the display from telemetry. To keep the event bus
+  light: raw B/X is emitted by the native tick only on state changes (not every
+  tick); throttle/brake are sent only in a vehicle, on trigger changes or a
+  10 Hz keepalive; weapon-out/pause native queries are skipped on foot; the HUD
+  callback returns before querying the viewport when nothing is drawn and
+  caches its font and text measurement; the optional menu bridge polls at 10 Hz
+  instead of every tick.
 - On a mode change it sends settings; the native side ignores heartbeat repeats,
   resets selection on the real switch, and waits for a snapshot from the target
   car's gearbox before applying manual. Changing cars in manual clears the old
@@ -88,27 +108,51 @@ to 1st. Nothing but the two clamp fields is ever written to the gearbox.
   snapshot arrives.
 - The script checks `vise.gameui.phone.is_open()` and
   `call_state().is_on_call` each tick, reporting `phone_active` to the native
-  half. While true the detour passes through to stock automatic, B/X are
-  released and the HUD hides; when it clears, the native side waits for a fresh
+  half. It also checks `WEAPON::IS_PED_ARMED(playerPed, 6)` (any non-melee
+  weapon out) and reports `weapon_out`. Either condition is temporary stock
+  automatic: the detour passes through, B/X are released, the HUD hides, and
+  shifts/roll are skipped; when it clears, the native side waits for a fresh
   snapshot and resumes manual in the car's current gear. The native side
-  disarms `manual_ready` before dropping the phone gate to avoid clamping a
-  stale gear in the gap.
-- Complete-stop roll-to-1st: the native tick watches `GET_ENTITY_SPEED` with a
-  `StopTracker` hysteresis (moving > 0.25 m/s, stopped <= 0.05 m/s); one tick
-  after a moving car reaches a complete stop, manual selects the lowest forward
-  gear so the game's LT reverse works.
+  disarms `manual_ready` before dropping either gate to avoid clamping a stale
+  gear in the gap.
+- Near-stop roll-to-1st (braking only): the native tick watches
+  `GET_ENTITY_SPEED` with a `StopTracker` hysteresis (defaults: re-arm above
+  1.0 mph / 0.447 m/s, roll at/below 0.5 mph / 0.224 m/s) and gates it with
+  `braking_for_roll` (live pad input, LT > 75%, RT <= 25%; all four tunable in
+  the menu). Once a car that was moving above the re-arm speed is at a crawl
+  while braking, manual selects the lowest forward gear; coasting at a crawl
+  keeps the current gear until LT is pressed. This exists because holding
+  2nd/3rd keeps the engine coupled and in most cars prevents an exact 0 m/s
+  stop; 1st then reaches the stop and the game's LT reverse works. The earlier
+  RPM/idle stall auto-downshift experiment is removed.
+- One-gear cars (`count - first <= 1`) are treated as automatic: the exact link
+  still resolves them, but the detour never clamps, shifts are ignored, stop
+  roll-to-first is skipped, B/X are released (`manual_ready` stays false) and
+  telemetry's `single_gear: true` hides the HUD.
 - The menu page is optional: if VISE's `menu_bridge` shared library is missing,
   the script still works.
 - The HUD runs in `vise.ui.on_hud`, so it never calls a native. It is a compact
   GTA VI-inspired deep-purple glass card with a pink/lilac accent showing only
-  the selected gear number. It is hidden in automatic, on foot, and whenever the
-  shared UI gate is active (`ui_blocked`: pause/map/phone-or-call/VISE menu);
-  the script also hides it on its own `ui_open` tick state. A separate
-  input-debug strip is off by default and can be enabled in the menu.
+  the selected gear number. It is hidden in automatic, on foot, for one-gear
+  cars (`single_gear`), whenever the shared UI gate is active (`ui_blocked`:
+  pause/map/phone-or-call/weapon-out/VISE menu/shop menu), and while LB or any
+  D-pad direction is held plus 0.5 s after release (cached on the tick as
+  `prompt_held`, so the prompt/wheel rows and options are never covered and the
+  card waits for their close animation); the script also hides it on its own
+  `ui_open` tick state. The input `ui_open` prompt gate itself still releases
+  immediately on button release. A separate input-debug strip is off by default
+  and can be enabled in the menu.
 - B and X are hidden from the game through VISE's `xinput1_4` proxy exports
-  while manual driving; the mod reads raw B/X through
+  while manual driving is armed (`manual_ready`); the mod reads raw B/X through
   `vise_xinput_get_raw_state`. They are released in pause/phone/call/map/VISE
-  menus and those menu presses are not turned into shifts.
+  menus, shop menus, and while LB or any D-pad direction is held as a prompt
+  gate (`ui_open`; with `pad_shift = dpad`, D-pad directions only gate after
+  0.25 s so quick taps shift), for one-gear cars, and during mode/car/phone
+  transitions; those presses are not turned into shifts. The script treats
+  telemetry `ui_blocked` as an input block too (drops raw edges, calls
+  `Controls:cancel`, hides the card) without echoing it back into `ui_open`, so
+  shop/VISE-menu/prompt pad input is never consumed as a shift and the gate
+  cannot stick on.
 
 ## Two release shapes
 
