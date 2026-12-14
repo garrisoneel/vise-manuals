@@ -4,13 +4,20 @@
 
 local Settings = {}
 
+-- Bump when a default changes in a way an old saved table should follow once.
+-- Version 2: the HUD was redesigned, so the old default-on input debug strip
+-- is switched off for existing players; it stays a menu toggle.
+Settings.VERSION = 2
+
 Settings.DEFAULTS = {
+    version = Settings.VERSION,
     enabled = true,
     start_manual = false,
     pad_shift = "b_x",
     hud = true,
     hud_corner = "br",
-    reverse = "gear",
+    input_debug = false,
+    reverse = "stock",
     over_rev = 115,
 }
 
@@ -19,7 +26,7 @@ local CORNERS = { br = true, bl = true, tr = true, tl = true }
 local REVERSE = { gear = true, stock = true }
 
 Settings.PAD_SHIFT_ORDER = { "b_x", "dpad", "none" }
-Settings.REVERSE_ORDER = { "gear", "stock" }
+Settings.REVERSE_ORDER = { "stock", "gear" }
 
 local PAD_SHIFT_LABEL = {
     b_x = "B / X taps",
@@ -55,6 +62,8 @@ function Settings.sanitize(raw)
     if type(raw) ~= "table" then
         return out
     end
+    local legacy = type(raw.version) ~= "number" or raw.version < Settings.VERSION
+    out.version = Settings.VERSION
     if type(raw.enabled) == "boolean" then
         out.enabled = raw.enabled
     end
@@ -63,6 +72,9 @@ function Settings.sanitize(raw)
     end
     if type(raw.hud) == "boolean" then
         out.hud = raw.hud
+    end
+    if type(raw.input_debug) == "boolean" and not legacy then
+        out.input_debug = raw.input_debug
     end
     if type(raw.pad_shift) == "string" and PAD_SHIFT[raw.pad_shift] then
         out.pad_shift = raw.pad_shift

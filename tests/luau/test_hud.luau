@@ -1,19 +1,13 @@
 local H = require("./harness")
 local Hud = require("../../packages/vise_manuals/scripts/lib/hud")
 
-H.test("no telemetry draws nothing", function()
+H.test("no telemetry shows --", function()
     H.eq(Hud.gear_text(nil), "--")
-    H.eq(Hud.mode_text(nil), "AUTO")
 end)
 
 H.test("manual shows the selected gear", function()
     local t = { manual = true, gear = 3, engaged = 2, reverse = 0 }
     H.eq(Hud.gear_text(t), "3")
-end)
-
-H.test("automatic shows the gear in the box", function()
-    local t = { manual = false, gear = 5, engaged = 2, reverse = 0 }
-    H.eq(Hud.gear_text(t), "2")
 end)
 
 H.test("reverse shows R", function()
@@ -31,31 +25,18 @@ H.test("a missing gear shows --", function()
     H.eq(Hud.gear_text({ manual = true }), "--")
 end)
 
-H.test("mode text", function()
-    H.eq(Hud.mode_text({ manual = true }), "MANUAL")
-    H.eq(Hud.mode_text({ manual = false }), "AUTO")
-end)
-
-H.test("the rev bar is a share of the redline, clamped", function()
-    H.near(Hud.bar_fraction(3000, 6000), 0.5, 0.0001)
-    H.near(Hud.bar_fraction(9000, 6000), 1.0, 0.0001)
-    H.near(Hud.bar_fraction(-5, 6000), 0.0, 0.0001)
-    H.near(Hud.bar_fraction(3000, 0), 0.0, 0.0001)
-    H.near(Hud.bar_fraction(nil, 6000), 0.0, 0.0001)
-end)
-
-H.test("the bar goes green, amber, red", function()
-    local r1, g1 = Hud.bar_color(0.2, false)
-    local r2, g2 = Hud.bar_color(0.75, false)
-    local r3, g3 = Hud.bar_color(0.95, false)
-    H.ok(g1 > r1, "green at low revs")
-    H.ok(r2 > g2, "amber in the middle")
-    H.ok(r3 > g3, "red at the top")
-end)
-
-H.test("a refusal is red whatever the revs", function()
-    local r, g, b = Hud.bar_color(0.1, true)
-    H.ok(r > 0.9 and g < 0.5 and b < 0.5, "refusal red")
+H.test("the gear panel is hidden in auto and on foot", function()
+    local settings = { hud = true }
+    H.ok(Hud.visible({ in_vehicle = true, manual = true, gear = 2 }, settings))
+    H.not_ok(Hud.visible({ in_vehicle = true, manual = false, gear = 2 }, settings),
+        "auto hides the gear panel")
+    H.not_ok(Hud.visible({ in_vehicle = false, manual = true, gear = 2 }, settings),
+        "on foot hides the gear panel")
+    H.not_ok(Hud.visible({ in_vehicle = true, manual = true, gear = 2 }, { hud = false }),
+        "the display setting hides the gear panel")
+    H.not_ok(Hud.visible({ in_vehicle = true, manual = true, gear = 2, ui_blocked = true },
+        settings), "pause/map/phone/VISE menus hide the gear panel")
+    H.not_ok(Hud.visible(nil, settings))
 end)
 
 H.test("the panel sits in its corner", function()
@@ -79,10 +60,82 @@ H.test("an unknown corner falls back to bottom right", function()
     H.eq(y, 1080 - Hud.PANEL_H - Hud.MARGIN)
 end)
 
-H.test("rpm text is whole and never negative", function()
-    H.eq(Hud.format_rpm(2999.6), "3000")
-    H.eq(Hud.format_rpm(-4), "")
-    H.eq(Hud.format_rpm(0 / 0), "")
+H.test("drawing in auto paints nothing", function()
+    local painted = 0
+    local ui = {
+        draw_rect = function() painted += 1 end,
+        draw_rect_outline = function() painted += 1 end,
+        draw_text = function() painted += 1 end,
+        measure_text = function() return 10, 10 end,
+        load_font = function() return 1 end,
+    }
+    Hud.draw(ui, { in_vehicle = true, manual = false, gear = 2 }, { hud = true }, 1920, 1080)
+    H.eq(painted, 0)
+end)
+
+H.test("drawing in manual shows only the gear number", function()
+    local texts = {}
+    local ui = {
+        draw_rect = function() end,
+        draw_rect_outline = function() end,
+        draw_text = function(_, _, text) table.insert(texts, text) end,
+        measure_text = function(text) return #text * 20, 40 end,
+        load_font = function() return 1 end,
+    }
+    Hud.draw(ui, { in_vehicle = true, manual = true, gear = 3, reverse = 0 },
+        { hud = true, hud_corner = "br" }, 1920, 1080)
+    H.eq(#texts, 1)
+    H.eq(texts[1], "3")
+end)
+
+H.test("input debug shows buttons, mode and gearbox state", function()
+    local lines = Hud.input_debug_lines({
+        pad = true,
+        script_manual = false,
+        pad_shift = "b_x",
+        events = true,
+        ui_open = false,
+        b_down = true,
+        b_flash = 0.2,
+        x_down = false,
+        x_flash = 0,
+        up_flash = 0.2,
+        down_flash = 0,
+        dpad_up_flash = 0,
+        dpad_down_flash = 0,
+        mode_flash = 0,
+        rt = 0.34,
+        last = "UP",
+    }, {
+        manual = true,
+        gear = 1,
+        engaged = 1,
+        wanted = 1,
+        valid = true,
+        identified = true,
+        enabled = true,
+        dry_run = false,
+        in_vehicle = true,
+        min = 0,
+        max = 6,
+        first = 1,
+        reverse = 0,
+        call_throttle = 0.33,
+        throttle_known = true,
+    })
+    H.eq(lines[1], "IN pad=Y scr=A plg=M map=b_x evt=Y ui=N")
+    H.eq(lines[2], "B:DT X:-- PU:T PD:- DU:- DD:- M:-")
+    H.eq(lines[3], "G sel=1 eng=1 want=1 v=Y id=Y en=Y dry=N")
+    H.eq(lines[4], "R min=0 max=6 first=1 rev=0 ref=-")
+    H.eq(lines[5], "CAR=Y RT=0.34 CT=0.33 KN=Y last=UP")
+end)
+
+H.test("input debug survives missing telemetry", function()
+    local lines = Hud.input_debug_lines({ script_manual = true }, nil)
+    H.eq(lines[1], "IN pad=? scr=M plg=? map=? evt=? ui=?")
+    H.eq(lines[3], "G sel=- eng=- want=- v=? id=? en=? dry=?")
+    H.eq(lines[4], "R min=- max=- first=- rev=- ref=-")
+    H.eq(lines[5], "CAR=? RT=0.00 CT=0.00 KN=? last=-")
 end)
 
 return true

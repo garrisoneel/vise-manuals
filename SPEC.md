@@ -11,21 +11,40 @@ every physics step.
 
 - Prologue: `41 57 41 56 41 55 41 54` (`push r15; push r14; push r13; push r12`),
   eight bytes, position independent. VISE's hook moves them to a trampoline.
-- Arguments (Windows x64):
+- Arguments (Windows x64): **14 in total**. Windows x64 assigns argument
+  registers by **position**: `rcx`/`xmm0` is position 0, `rdx`/`xmm1` position
+  1, `r8`/`xmm2` position 2, `r9`/`xmm3` position 3, then the stack. Because
+  `gearbox` occupies position 0 (`rcx`), the game passes its first three floats
+  in `xmm1`, `xmm2`, `xmm3` — there is no `xmm0` argument. The caller writes the
+  ten stack slots at `[rsp+0x20]`..`[rsp+0x68]` before the call; at entry they
+  are `[rsp+0x28]`..`[rsp+0x70]`, and after the prologue the update reads them
+  at `[rsp+0x1c0]`..`[rsp+0x208]`.
 
-  | Slot | Meaning |
-  | :--- | :--- |
-  | `rcx` | gearbox |
-  | `xmm0` | not used by this mod (passed through untouched) |
-  | `xmm1` | throttle 0..1, the driver's trigger, lightly smoothed; the game zeroes it while it shifts and at the limiter |
-  | `xmm2` | engine idle speed, rad/s |
-  | `xmm3` | engine top speed, rad/s (the redline) |
-  | stack `[rsp+0x28]` | engine speed now, rad/s |
+  | Position | Location | Meaning |
+  | :--- | :--- | :--- |
+  | 0 | `rcx` | gearbox |
+  | 1 | `xmm1` | throttle 0..1, the driver's trigger, lightly smoothed; the game zeroes it while it shifts and at the limiter |
+  | 2 | `xmm2` | engine idle speed, rad/s |
+  | 3 | `xmm3` | engine top speed, rad/s (the redline) |
+  | 4 | stack `[rsp+0x28]` | engine speed now, rad/s |
+  | 5 | stack `[rsp+0x30]` | byte/bool `a6` (caller writes only the low byte) |
+  | 6..13 | stack `[rsp+0x38]`..`[rsp+0x70]` | eight floats `a7`..`a14` (shift timer, clutch and torque-cut inputs; not interpreted by this mod) |
 
-  The detour is declared `float(void*, float, float, float, float, float)` so
-  every incoming register and stack slot is forwarded unchanged. The return type
-  is a hedge: a `void` function's caller ignores `xmm0`, so returning the
-  original's float is safe for `void` and correct if the function returns one.
+  The detour must have the game's full true signature. The plugin declares
+
+  ```cpp
+  float(void* gearbox, float throttle, float idle, float top,
+        float engine_speed, std::uint8_t a6, float a7, float a8, float a9,
+        float a10, float a11, float a12, float a13, float a14);
+  ```
+
+  and forwards every argument to `original`. Declaring fewer arguments drops
+  the stack and leaves the shift logic with garbage (rev in place). Declaring an
+  extra `xmm0` float (15 parameters) shifts every stack slot by one and
+  forwarding `a7` as `uint8_t` corrupts its upper bytes — automatic
+  transmissions (player and traffic) then stay stuck in gear at the limiter.
+  Both mistakes are fixed. The return type is a hedge: the update's caller
+  ignores the result, so a float is safe either way.
 
 - At its end the update clamps the gear it wants into
   `[+0xdc, +0xd8]` and then shifts toward it with its own shift timer, clutch and
@@ -62,8 +81,14 @@ For the player's gearbox only, in manual mode:
 5. Write `+0xdc = min` and `+0xd8 = max` back. Nothing else in the game ever sees
    the changed limits.
 
-In automatic mode, on foot, in a gearless vehicle, or when the snapshot does not
-validate, steps 3–5 are skipped and the mod is a pure pass-through.
+In automatic mode, when the mod is disabled or faulted off, the detour returns
+the original update immediately without reading or writing any gearbox state.
+On foot, in a gearless vehicle, or when the snapshot does not validate, steps
+3–5 are skipped and the mod is a pure pass-through.
+
+When the player changes cars while in manual, the old selection is cleared and
+the new car starts from its lowest forward gear (normally 1st; mission/script
+gear caps still win), after a snapshot from the new car's gearbox arrives.
 
 ### Why a hook and not the native
 
@@ -87,31 +112,34 @@ real car gearbox:
 A gearbox that fails this is blacklisted for the session with one log line, so a
 different build can never be written to by guesswork.
 
-## Which gearbox is the player's
+## Which gearbox is the player's (working exact link)
 
 The update is called for every vehicle, and the calls carry no vehicle handle.
-The player's gearbox is found the same way the reference does it: by its throttle.
+The player's gearbox is linked exactly from the player's vehicle on the script
+tick thread:
 
-- The Luau half polls the pad's RT (`vise.input.pad_axis("RT")`, which sees
-  `vise-mnk`'s virtual pad for keyboard players) and sends the value to the
-  plugin every tick.
-- The plugin also knows, from natives, whether the player is sitting in a vehicle
-  (`IS_PED_SITTING_IN_ANY_VEHICLE` and not `IS_PED_ON_FOOT`).
+1. `PLAYER_PED_ID` (`0x6471F11FF69D8A77`)
+2. `GET_VEHICLE_PED_IS_USING(ped, 0)` (`0xE5D157829F6B52FE`) → 16-byte `scrGuid`
+3. GUID resolver `0x004372D0` (RVA `0x4372D0`): `const scrGuid*` → `CVehicle*`
+4. `uint32_t ecs = *(uint32_t*)(CVehicle + 0x9C)`
+5. `CVehicleECS_C10` getter RVA `0x5056860` with `ecs`
+6. **gearbox = `C10 + 0x10`** (the gearbox is embedded in the handling component)
 
-Matching, per update:
+Why `C10 + 0x10` is the pointer the hooked update receives:
 
-- `held_shut` = the game is shifting (`engaged != wanted`) or the revs are at
-  `>= 95%` of the top; the update's throttle is not the driver's then.
-- **Strong evidence**: the pad is partly pressed (`0.05..0.95`) and the update's
-  throttle is within `0.1` of it. Adopt that gearbox.
-- **Disagreement**: the update's throttle differs by more than `0.1` while not
-  `held_shut`. Drop the current candidate.
-- The candidate keeps its place until its own evidence fails, or it has not been
-  seen for 90 ticks (~1.5 s). Leaving the vehicle clears it.
+- `0x1402C6290` stores the `C10` getter result (`0x145056860`) at
+  `vehicle_state + 0x20`.
+- `0x145191270` copies `[vehicle_state + 0x20] + 0x10` into the drivetrain
+  context at `+0x2A8`.
+- `0x145198890` loads `r14 = [rsi + 0x10]`, `rdi = [r14 + 0x2A8]`, and calls the
+  wrapper `0x1451998F0` with `rcx = rdi`; the wrapper tail-jumps to `0x145199C60`.
+- `C10 + 0x18` is the handling-data pointer, matching `gearbox + 0x08`.
 
-Traffic never supplies strong evidence (its throttle is AI-driven and does not
-track the pad), and coasting never adopts anything, because adoption requires a
-partly pressed trigger.
+The pointer is validated with a guarded read and `plausible` before use; if the
+chain fails, a throttled `exact fail ...` log line says which link broke. The
+scored throttle finder remains only as a fallback in manual mode when the exact
+pointer is unavailable; it is never used in automatic mode (the detour returns
+the original update immediately).
 
 ## Gears and reverse
 
@@ -122,19 +150,19 @@ Indices are the game's: `reverse` (usually 0), `first` (usually 1) … `count-1`
   `reverse`, allowed only when
   - a reverse index exists,
   - the player's vehicle speed is under **2.0 m/s**, and
-  - `reverse` mode is `gear` (the default).
-- Reverse is held like any other gear (`min = max = reverse`), so RT drives
-  backwards through the game's own negative ratio. LT stays a brake.
+  - `reverse` mode is `gear`.
+- With `reverse = stock` (the default), the lowest allowed gear stays at the
+  reverse index while the held gear is `first`, so stopping in 1st and holding
+  LT reverses exactly as in the base game. Manual mode never adopts reverse on
+  entry: it starts from the lowest forward gear (`manual_start_gear`).
+- With `reverse = gear`, reverse is held like any other gear
+  (`min = max = reverse`), so RT drives backwards through the game's own
+  negative ratio. LT stays a brake. This path is still experimental.
 - From reverse, upshift returns to `first`.
 
-Over-rev guard, on a downshift inside the forward range:
-
-```
-revs_after = engine_speed * ratio[target] / ratio[engaged]
-refuse when revs_after > over_rev_percent/100 * top
-```
-
-The refusal is reported to the HUD, which flashes red.
+There is no mod-side over-rev guard: downshifts are always passed to the game's
+own gearbox update and its limiter decides whether the revs are allowed. The
+old `over_rev` setting is kept in the payload for compatibility and ignored.
 
 ## Settings owned by the plugin
 
@@ -142,9 +170,10 @@ The refusal is reported to the HUD, which flashes red.
 | :--- | :--- | :--- |
 | `enabled` | true | Off = pass-through |
 | `start_manual` | false | Mode at load |
-| `reverse` | `gear` | `stock` leaves reverse to the game: in 1st the lowest allowed gear stays at the reverse index, so stopping and holding LT reverses as in the base game |
+| `reverse` | `stock` | `stock` leaves reverse to the game: in 1st the lowest allowed gear stays at the reverse index, so stopping and holding LT reverses as in the base game; `gear` makes R selectable |
 | `over_rev_percent` | 115 | Guard threshold |
 | `dry_run` | false | Identify and report, never write |
+| `over_rev` | 115 | Legacy, ignored (the game's limiter decides) |
 
 `hud`, `hud_corner` and `pad_shift` are Luau-only settings; they never reach the
 plugin.

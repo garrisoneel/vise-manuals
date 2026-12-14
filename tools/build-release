@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGES_DIR = ROOT / "packages"
 
 REQUIRE_AT = re.compile(r"""require\s*\(\s*(["'])@/([^"']+)\1\s*\)""")
+ASSET_AT = re.compile(r"""(["'])@/assets/""")
 LEFTOVER_AT = re.compile(r"""(["'])@/""")
 NATIVE_SUFFIXES = (".asi", ".so")
 
@@ -59,6 +60,9 @@ def read_manifest(package_dir: Path) -> dict:
 
 def rewrite_requires(text: str, mod_id: str) -> str:
     text = REQUIRE_AT.sub(lambda m: f'require("{mod_id}/{m.group(2)}")', text)
+    # Package assets live in packages/<id>/assets; in the flat layout they are
+    # copied to scripts/assets/<id>/ and referenced relative to scripts/.
+    text = ASSET_AT.sub(lambda m: f'{m.group(1)}assets/{mod_id}/', text)
     if LEFTOVER_AT.search(text):
         fail(f"a '@/' path survived the flat rewrite in a {mod_id} module")
     return text
@@ -115,6 +119,10 @@ def build_flat_tree(package_dir: Path, manifest: dict, out: Path, require_native
 
     # Bare requires are "<id>/<module>": VISE looks them up in scripts/lib, so the
     # modules above landed at scripts/lib/<id>/<module>.luau.
+    assets_src = package_dir / "assets"
+    if assets_src.is_dir():
+        shutil.copytree(assets_src, scripts / "assets" / mod_id)
+
     natives = [p for p in package_dir.rglob("*") if p.suffix in NATIVE_SUFFIXES]
     if require_native and not natives:
         fail("no built .asi to ship in the flat layout; build the plugin first")
@@ -183,6 +191,9 @@ def install(package_dir: Path, manifest: dict, runner: Path) -> None:
             parts = parts[1:]
         target = (flat_root / "scripts" / "lib" / mod_id).joinpath(*parts).with_suffix(".luau")
         copy_file_rewritten(path, target, mod_id)
+    assets_src = package_dir / "assets"
+    if assets_src.is_dir():
+        shutil.copytree(assets_src, flat_root / "scripts" / "assets" / mod_id)
     for native in package_dir.rglob("*"):
         if native.suffix in NATIVE_SUFFIXES:
             (flat_root / "plugins").mkdir(parents=True, exist_ok=True)

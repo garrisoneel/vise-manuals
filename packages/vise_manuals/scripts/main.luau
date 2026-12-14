@@ -18,6 +18,26 @@ local settings = Settings.load(vise.storage)
 local manual = settings.start_manual == true
 local controls = Controls.new({ pad_shift = settings.pad_shift })
 local telemetry = nil
+local raw_input = nil
+local input_debug = {
+    pad = false,
+    script_manual = manual,
+    events = false,
+    ui_open = false,
+    pad_shift = settings.pad_shift,
+    b_down = false,
+    x_down = false,
+    b_flash = 0,
+    x_flash = 0,
+    up_flash = 0,
+    down_flash = 0,
+    dpad_up_flash = 0,
+    dpad_down_flash = 0,
+    mode_flash = 0,
+    rt = 0.0,
+    last = "",
+    last_age = 0,
+}
 local clock = 0.0
 local sync_accum = 0.0
 local resend_accum = 0.0
@@ -84,10 +104,23 @@ local function bind_menu()
             save_settings()
         end)
 
-    page:add_toggle("hud", "Gear display", "Gear, mode and revs while driving.", settings.hud,
+    page:add_toggle("hud", "Gear display", "Gear number while driving manual.", settings.hud,
         function(on)
             settings.hud = on
             save_settings()
+        end)
+
+    page:add_toggle("input_debug", "Input debug",
+        "Show shift buttons, script/plugin mode and the last shift on the HUD.",
+        settings.input_debug,
+        function(on)
+            settings.input_debug = on
+            save_settings()
+        end)
+
+    page:add_action("forget_car", "Re-identify car",
+        "Forget the current gearbox and find the player's car again.", function()
+            emit(INPUT_EVENT, { forget_car = true })
         end)
 
     page:add_action("pad_shift", "Pad shift: " .. Settings.pad_shift_label(settings.pad_shift),
@@ -121,6 +154,11 @@ if vise.events and type(vise.events.on) == "function" then
     pcall(vise.events.on, TELEMETRY_EVENT, function(payload)
         if type(payload) == "table" then
             telemetry = payload
+        end
+    end)
+    pcall(vise.events.on, "vise:manuals.raw_input", function(payload)
+        if type(payload) == "table" then
+            raw_input = payload
         end
     end)
 end
@@ -177,19 +215,57 @@ local function key_just(input, name)
     return ok and value == true
 end
 
-local function read_input(pad)
+local function merged(raw, key, fallback)
+    if type(raw) == "table" and type(raw[key]) == "boolean" then
+        return raw[key]
+    end
+    return fallback
+end
+
+local function read_input(pad, raw, ui_open)
     local input = vise.input
+    if ui_open then
+        -- A menu owns B/X now. Pass them through to the game and do not turn
+        -- the same press into a shift when the menu closes.
+        return {
+            b_down = false,
+            b_just = false,
+            x_down = false,
+            x_just = false,
+            pad_up_just = false,
+            pad_down_just = false,
+            key_up_just = false,
+            key_down_just = false,
+            key_mode_just = false,
+        }
+    end
     return {
-        b_down = pad_down(pad, "B"),
-        b_just = pad_just(pad, "B"),
-        x_down = pad_down(pad, "X"),
-        x_just = pad_just(pad, "X"),
+        b_down = merged(raw, "b_down", pad_down(pad, "B")),
+        b_just = merged(raw, "b_just", pad_just(pad, "B")),
+        x_down = merged(raw, "x_down", pad_down(pad, "X")),
+        x_just = merged(raw, "x_just", pad_just(pad, "X")),
         pad_up_just = pad_just(pad, "DPAD_UP"),
         pad_down_just = pad_just(pad, "DPAD_DOWN"),
         key_up_just = key_just(input, "PAGEUP"),
         key_down_just = key_just(input, "PAGEDOWN"),
         key_mode_just = key_just(input, "M"),
     }
+end
+
+local function game_ui_open()
+    if vise.gameui and vise.gameui.phone and type(vise.gameui.phone.is_open) == "function" then
+        local ok, open = pcall(vise.gameui.phone.is_open)
+        if ok and open == true then
+            return true
+        end
+    end
+    if vise.native and type(vise.native.call) == "function" then
+        local ok, paused = pcall(vise.native.call, "MISC::_GET_PAUSE_STATE_FLAGS", "->b")
+        if ok and paused == true then
+            return true
+        end
+    end
+    return false
 end
 
 vise.on_tick(function(dt)
@@ -199,13 +275,44 @@ vise.on_tick(function(dt)
     end
     clock = clock + step
 
-    local pad = read_pad()
-    local actions = controls:update(clock, read_input(pad))
+    local ui_open = game_ui_open()
+    if ui_open ~= input_debug.ui_open then
+        input_debug.ui_open = ui_open
+        raw_input = nil -- drop a B/X edge that belonged to the menu
+        emit(INPUT_EVENT, { ui_open = ui_open, manual = manual })
+    end
 
+    local pad = read_pad()
+    local input = read_input(pad, raw_input, ui_open)
+    local actions = controls:update(clock, input)
+
+    local function flash(previous, just)
+        if just == true then
+            return 0.3
+        end
+        return math.max(0, (previous or 0) - step)
+    end
+
+    input_debug.pad = pad ~= nil
+    input_debug.pad_shift = settings.pad_shift
+    input_debug.events = vise.events ~= nil and type(vise.events.emit) == "function"
+    input_debug.b_down = input.b_down == true
+    input_debug.x_down = input.x_down == true
+    input_debug.b_flash = flash(input_debug.b_flash, input.b_just)
+    input_debug.x_flash = flash(input_debug.x_flash, input.x_just)
+    input_debug.up_flash = flash(input_debug.up_flash, input.key_up_just)
+    input_debug.down_flash = flash(input_debug.down_flash, input.key_down_just)
+    input_debug.dpad_up_flash = flash(input_debug.dpad_up_flash, input.pad_up_just)
+    input_debug.dpad_down_flash = flash(input_debug.dpad_down_flash, input.pad_down_just)
+    input_debug.mode_flash = flash(input_debug.mode_flash, input.key_mode_just)
+
+    local last = nil
     for _, action in actions do
         if action.kind == "shift" then
+            last = action.dir > 0 and "UP" or "DN"
             emit(INPUT_EVENT, { shift = action.dir > 0 and "up" or "down" })
         elseif action.kind == "mode" then
+            last = "MODE"
             manual = not manual
             send_settings()
             if menu then
@@ -213,11 +320,24 @@ vise.on_tick(function(dt)
             end
         end
     end
+    if last ~= nil then
+        input_debug.last = last
+        input_debug.last_age = 0
+    else
+        input_debug.last_age = (input_debug.last_age or 0) + step
+        if input_debug.last_age > 1.2 then
+            input_debug.last = ""
+        end
+    end
+    input_debug.script_manual = manual
 
+    input_debug.rt = 0.0
     if pad and type(pad.pad_axis) == "function" then
         local ok, value = pcall(pad.pad_axis, "RT")
         if ok and type(value) == "number" then
-            emit(INPUT_EVENT, { throttle = math.clamp(value, 0, 1) })
+            local rt = math.clamp(value, 0, 1)
+            input_debug.rt = rt
+            emit(INPUT_EVENT, { throttle = rt, manual = manual })
         end
     end
 
@@ -245,15 +365,18 @@ end)
 -- ---------------------------------------------------------------------------
 if vise.ui and type(vise.ui.on_hud) == "function" then
     pcall(vise.ui.on_hud, function()
-        if settings.hud ~= true or type(telemetry) ~= "table" or telemetry.in_vehicle ~= true then
-            return
-        end
         local width, height = 0, 0
         if type(vise.ui.viewport_size) == "function" then
             local ok, w, h = pcall(vise.ui.viewport_size)
             if ok then
                 width, height = w, h
             end
+        end
+        if settings.input_debug == true then
+            Hud.draw_input_debug(vise.ui, input_debug, telemetry, width, height)
+        end
+        if input_debug.ui_open == true or not Hud.visible(telemetry, settings) then
+            return
         end
         Hud.draw(vise.ui, telemetry, settings, width, height)
     end)

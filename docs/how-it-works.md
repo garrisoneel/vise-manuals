@@ -24,7 +24,20 @@ packages/vise_manuals/
   different game build fails registration with `VISE_ERR_NOT_FOUND` instead of
   patching whatever lives at that offset now.
 - VISE moves the first instructions to a trampoline and keeps the function's
-  arguments as they were. The detour forwards every register and stack slot.
+  arguments as they were. The detour declares the update's true 14-argument
+  signature (`gearbox` in `rcx`, three floats in `xmm1`–`xmm3`, then ten stack
+  slots: engine speed, byte `a6`, and eight floats `a7`–`a14`) and forwards
+  every register and stack slot. Declaring fewer arguments drops the shift
+  timer/clutch inputs; declaring an extra `xmm0` float shifts the stack by one
+  and corrupts `a7`, which leaves automatic cars stuck at the limiter.
+- In automatic mode (or disabled/faulted off) the detour calls the original and
+  returns immediately; it does not read or write any gearbox state.
+- **Exact vehicle link:** on the script thread, `GET_VEHICLE_PED_IS_USING` gives
+  the player's vehicle `scrGuid`; GUID resolver `0x004372D0` gives `CVehicle*`;
+  `[CVehicle + 0x9C]` is its ECS handle; the `CVehicleECS_C10` getter RVA
+  `0x5056860` returns the handling component; the gearbox is embedded at
+  `C10 + 0x10`. That is the exact pointer the hooked update receives. See
+  `SPEC.md` and `docs/current-state.md` for the binary proof.
 - VISE removes the hook before `vise_plugin_shutdown`, and never unloads a module
   that has hooked, so a game thread inside the detour always finishes safely.
 
@@ -47,8 +60,8 @@ duration of the update, which the detour gives for free.
 **What is deliberately absent.** No clutch, no drive-state write, no torque
 trickery: the reference's clutch wrote the gearbox's drive state after the update
 to cut torque to the wheels, and that is the single riskiest write in the whole
-design. LT stays a brake, reverse is a gear, and nothing but the two clamp fields
-is ever written.
+design. LT stays a brake, reverse is stock by default (`reverse = gear` is the
+opt-in experiment), and nothing but the two clamp fields is ever written.
 
 ## The Luau half
 
@@ -57,7 +70,15 @@ is ever written.
   `vise.storage` and draws the display from telemetry.
 - The menu page is optional: if VISE's `menu_bridge` shared library is missing,
   the script still works.
-- The HUD runs in `vise.ui.on_hud`, so it never calls a native.
+- The HUD runs in `vise.ui.on_hud`, so it never calls a native. It is a compact
+  GTA VI-inspired dark glass card showing only the selected gear number, and it
+  is hidden in automatic and on foot. A separate input-debug strip is off by
+  default and can be enabled in the menu.
+- Changing cars in manual clears the old selection and starts the new car from
+  its lowest forward gear once its gearbox snapshot arrives.
+- B and X are hidden from the game through VISE's `xinput1_4` proxy exports
+  while manual driving; they are released in pause/phone/map/VISE menus and
+  those menu presses are not turned into shifts.
 
 ## Two release shapes
 
@@ -83,10 +104,13 @@ as a shift.
 VISE Manuals implements the same documented mechanism as an external `.asi`:
 
 - same function, same fields, same "clamp for one update" trick;
-- input comes from VISE's pad API instead of the layer;
-- buttons cannot be swallowed, so a B/X tap also reaches the game (the mod offers
-  `dpad` and `none` pad mappings for that reason);
+- the player's gearbox is linked exactly from the player's own vehicle rather
+  than matched by throttle;
+- input comes from VISE's pad API instead of the layer, and B/X are hidden from
+  the game while manual driving through VISE's xinput bridge (`dpad` and `none`
+  mappings remain available);
 - no clutch, by choice.
 
 Everything the mod knows about the game comes from the reference's public
-`SPEC.md`; no Manual-6 code is copied.
+`SPEC.md` plus the exact vehicle/component link documented in
+`docs/current-state.md`; no Manual-6 code is copied.

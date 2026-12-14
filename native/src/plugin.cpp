@@ -19,6 +19,7 @@
 #include "json_lite.hpp"
 #include "manual_logic.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -29,6 +30,7 @@
 
 #if defined(_MSC_VER)
 #include <excpt.h>
+#include <windows.h>
 #endif
 
 namespace {
@@ -40,12 +42,30 @@ constexpr std::uint64_t kGearboxUpdateRva = 0x5199c60ULL;
 constexpr std::array<std::uint8_t, 8> kGearboxUpdateStart = {0x41, 0x57, 0x41, 0x56,
                                                               0x41, 0x55, 0x41, 0x54};
 
-// The update's own signature: gearbox, an unused float, throttle, idle, top,
-// and the engine speed on the stack. Forwarded unchanged; the float return is a
-// hedge for a `void` function (callers ignore xmm0) and correct if it returns a
-// float.
-using UpdateFn = float(void *gearbox, float unused, float throttle, float idle,
-                       float top, float engine_speed);
+// The update's own signature. On Windows x64 the register slot depends on the
+// *position* of the argument: rcx/xmm0 is position 0, rdx/xmm1 is position 1,
+// r8/xmm2 is position 2, r9/xmm3 is position 3, and everything after is on the
+// stack. `gearbox` occupies position 0 (rcx), so the game passes its first
+// three floats in xmm1, xmm2 and xmm3 — there is no xmm0 argument. The rest are
+// ten stack slots at [rsp+0x28]..[rsp+0x70] on entry:
+//
+//   rcx              gearbox
+//   xmm1             throttle (0..1, lightly smoothed)
+//   xmm2             engine idle speed (rad/s)
+//   xmm3             engine top speed / redline (rad/s)
+//   stack [rsp+0x28] engine speed now (float)
+//   stack [rsp+0x30] byte/bool a6 (`mov byte ptr [rsp+0x28], al` at 0x145198B70)
+//   stack [rsp+0x38] a7..a14: eight floats (shift timer, clutch, torque cut)
+//
+// Exactly 14 arguments in total. The extra xmm0/five-float signature used
+// earlier shifted the stack by one slot and forwarded a7 through a uint8_t,
+// corrupting its upper bytes: automatic transmissions (player and traffic)
+// stayed stuck in gear at the limiter. Every parameter must be forwarded with
+// the game's true type. The return is a hedge: the caller ignores the result.
+using UpdateFn = float(void *gearbox, float throttle, float idle, float top,
+                       float engine_speed, std::uint8_t a6, float a7, float a8,
+                       float a9, float a10, float a11, float a12, float a13,
+                       float a14);
 
 UpdateFn *g_original = nullptr;
 
@@ -53,10 +73,27 @@ constexpr std::uint64_t kPlayerPedId = 0x6471F11FF69D8A77ULL;
 constexpr std::uint64_t kIsPedSittingInAnyVehicle = 0x124601077D955A79ULL;
 constexpr std::uint64_t kIsPedOnFoot = 0x4C80A64DFE011982ULL;
 constexpr std::uint64_t kGetEntitySpeed = 0x5ACC207E04945AEFULL;
+constexpr std::uint64_t kGetVehiclePedIsUsing = 0xE5D157829F6B52FEULL;
+
+// 1.0.2.1 game-image functions:
+//   0x004372D0: const scrGuid* -> fwExtensibleBase* (CVehicle*/CPed*/...)
+//   0x05056860: CVehicleECS_C10 getter (handling component; uint32_t ecs_handle)
+// `entity+0x9C` is the vehicle's ECS handle. The gearbox is embedded in C10 at
+// `+0x10`: 0x145191270 copies `[vehicle_state+0x20] + 0x10` (C10 from
+// 0x1402C6290, which calls 0x145056860) into the drivetrain context's `+0x2A8`,
+// and 0x145198890 loads that into rdi and calls the gearbox wrapper with it as
+// rcx. C10+0x18 is the handling-data pointer, matching gearbox+0x08.
+constexpr std::uint64_t kResolveGuidRva = 0x4372D0ULL;
+constexpr std::uint64_t kHandlingComponentRva = 0x5056860ULL;
+constexpr std::uintptr_t kEcsHandleOffset = 0x9C;
+constexpr std::uintptr_t kGearboxInHandling = 0x10;
 
 constexpr const char *kTelemetryEvent = "vise:manuals.telemetry";
 constexpr const char *kInputEvent = "vise:manuals.input";
 constexpr const char *kSettingsEvent = "vise:manuals.settings";
+constexpr const char *kRawInputEvent = "vise:manuals.raw_input";
+
+constexpr std::uint64_t kGetPauseStateFlags = 0x720E1FEEB8C2F549ULL;
 
 constexpr int kThrottleStaleTicks = 30; // ~0.5 s at 60 Hz
 constexpr double kTelemetryInterval = 0.1;
@@ -79,22 +116,33 @@ struct Shared {
     std::atomic<float> driver_throttle{0.0f};
     std::atomic<bool> enabled{true};
     std::atomic<bool> dry_run{false};
+    std::atomic<bool> ui_open{false};
     std::atomic<int> mode{static_cast<int>(vm::Mode::Auto)};
     std::atomic<int> selected{vm::kNoGear};
+    std::atomic<std::uintptr_t> exact_gearbox{0};
+    std::atomic<std::uintptr_t> player_vehicle{0};
+    std::atomic<std::uintptr_t> snapshot_gearbox{0};
 
     // Written by event callbacks, consumed by the tick.
     std::atomic<int> pending_mode{-1};
     std::atomic<int> pending_shift{0};
-    std::atomic<bool> reverse_is_gear{true};
+    std::atomic<bool> pending_forget{false};
+    std::atomic<bool> reverse_is_gear{false};
     std::atomic<int> over_rev_percent{115};
     std::atomic<std::uint64_t> last_throttle_tick{0};
 
     // Diagnostics.
+    std::atomic<float> player_throttle{0.0f};
     std::atomic<std::uint64_t> calls{0};
     std::atomic<std::uint64_t> writes{0};
     std::atomic<std::uint32_t> faults{0};
     std::atomic<bool> faulted_off{false};
     std::atomic<bool> invalid_snapshot{false};
+
+    // The scored finder is written by the detour under finder_busy. The tick
+    // never touches it.
+    vm::Finder finder{};
+    std::atomic<bool> finder_busy{false};
 
     // Tick-thread only.
     vm::Selector selector{};
@@ -102,6 +150,17 @@ struct Shared {
     double since_telemetry = 0.0;
     double since_log = 0.0;
     bool last_in_vehicle = false;
+    bool last_ui_blocked = false;
+    bool raw_b = false;
+    bool raw_x = false;
+    std::uint64_t last_vehicle_lo = 0;
+    std::uint64_t last_vehicle_hi = 0;
+    std::uintptr_t last_exact = 0;
+    std::uintptr_t last_car_exact = 0;
+    bool force_first_gear = false;
+    bool manual_init_pending = false;
+    std::uint32_t manual_init_seq = 0;
+    std::uint64_t last_exact_log = 0;
     vm::ShiftOutcome refusal = vm::ShiftOutcome::None;
     std::uint32_t last_faults = 0;
     double refusal_age = 1.0;
@@ -110,6 +169,7 @@ struct Shared {
 
 Shared g_shared;
 vise::Host g_host(nullptr);
+std::uintptr_t g_image_base = 0;
 vise_handle_t g_hook{};
 vise_handle_t g_tick{};
 vise_handle_t g_input_sub{};
@@ -117,6 +177,65 @@ vise_handle_t g_settings_sub{};
 bool g_started = false;
 bool g_logging = false;
 bool g_start_manual = false;
+
+// VISE's xinput1_4 proxy can hide buttons from the game. It is what vise-menu
+// uses while its overlay is open; the exports are also available to plugins.
+using GetRawStateFn = std::uint32_t (*)(std::uint32_t, void *);
+GetRawStateFn g_get_raw_state = nullptr;
+bool g_has_events = false;
+
+#if defined(_MSC_VER)
+using SetSuppressMaskFn = void(WINAPI *)(std::uint16_t);
+using GetSuppressMaskFn = std::uint32_t(__cdecl *)(void);
+SetSuppressMaskFn g_set_suppress = nullptr;
+GetSuppressMaskFn g_get_suppress = nullptr;
+std::uint32_t g_suppress_added = 0;
+
+void attach_input_suppress() noexcept
+{
+    HMODULE proxy = GetModuleHandleW(L"xinput1_4.dll");
+    if (proxy == nullptr)
+        return;
+    g_set_suppress = reinterpret_cast<SetSuppressMaskFn>(
+        GetProcAddress(proxy, "vise_xinput_set_suppress_mask"));
+    g_get_suppress = reinterpret_cast<GetSuppressMaskFn>(
+        GetProcAddress(proxy, "vise_xinput_get_suppress_mask"));
+    g_get_raw_state = reinterpret_cast<GetRawStateFn>(
+        GetProcAddress(proxy, "vise_xinput_get_raw_state"));
+    if (g_set_suppress == nullptr || g_get_suppress == nullptr ||
+        g_get_raw_state == nullptr) {
+        g_set_suppress = nullptr;
+        g_get_suppress = nullptr;
+        g_get_raw_state = nullptr;
+    }
+}
+
+// B and X are the mod's shift buttons, but the game's own car actions use them
+// too. Hide them from the game while manual driving; leave every other bit
+// (including the menu's own suppress mask) alone.
+void update_input_suppress(bool hide) noexcept
+{
+    if (g_set_suppress == nullptr || g_get_suppress == nullptr)
+        return;
+    constexpr std::uint32_t kShiftButtons = 0x2000u | 0x4000u; // XInput B, X
+    const std::uint32_t current = g_get_suppress();
+    if (hide) {
+        const std::uint32_t add = kShiftButtons & ~current;
+        if (add != 0) {
+            g_set_suppress(static_cast<std::uint16_t>(current | add));
+            g_suppress_added |= add;
+        }
+    } else if (g_suppress_added != 0) {
+        const std::uint32_t remove = g_suppress_added & current;
+        if (remove != 0)
+            g_set_suppress(static_cast<std::uint16_t>(current & ~remove));
+        g_suppress_added = 0;
+    }
+}
+#else
+void attach_input_suppress() noexcept {}
+void update_input_suppress(bool) noexcept {}
+#endif
 
 // ---------------------------------------------------------------------------
 // Snapshot publishing (single writer: the detour)
@@ -130,7 +249,7 @@ void publish_snapshot(const vm::Snapshot &snapshot) noexcept
     seq.store(seq.load(std::memory_order_relaxed) + 1u, std::memory_order_release);
 }
 
-bool read_snapshot(vm::Snapshot &out) noexcept
+bool read_snapshot(vm::Snapshot &out, std::uint32_t *out_seq = nullptr) noexcept
 {
     auto &seq = g_shared.snap_seq;
     for (int attempt = 0; attempt < 4; ++attempt) {
@@ -139,8 +258,11 @@ bool read_snapshot(vm::Snapshot &out) noexcept
             continue;
         std::memcpy(&out, &g_shared.snapshot, sizeof out);
         std::atomic_thread_fence(std::memory_order_acquire);
-        if (seq.load(std::memory_order_acquire) == first)
+        if (seq.load(std::memory_order_acquire) == first) {
+            if (out_seq != nullptr)
+                *out_seq = first;
             return true;
+        }
     }
     return false;
 }
@@ -148,6 +270,30 @@ bool read_snapshot(vm::Snapshot &out) noexcept
 // ---------------------------------------------------------------------------
 // The detour. Game thread. Atomics and the gearbox only.
 // ---------------------------------------------------------------------------
+bool readable_memory(const void *address, std::size_t size) noexcept
+{
+#if defined(_MSC_VER)
+    if (address == nullptr || size == 0)
+        return false;
+    std::uintptr_t at = reinterpret_cast<std::uintptr_t>(address);
+    const std::uintptr_t end = at + size;
+    while (at < end) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (VirtualQuery(reinterpret_cast<const void *>(at), &info, sizeof info) == 0)
+            return false;
+        if (info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0)
+            return false;
+        const std::uintptr_t region = reinterpret_cast<std::uintptr_t>(info.BaseAddress);
+        at = region + info.RegionSize;
+    }
+    return true;
+#else
+    (void)address;
+    (void)size;
+    return false;
+#endif
+}
+
 // A gearbox pointer comes from the game and should be valid, but a wrong offset
 // on a build that happens to share the prologue must not take the game down from
 // a physics thread. The first reads are guarded; a fault disables the mod.
@@ -171,8 +317,10 @@ bool read_gearbox_guarded(const void *gearbox, float engine_speed, float top,
 #endif
 }
 
-float on_gearbox_update(void *gearbox, float unused, float throttle, float idle,
-                        float top, float engine_speed)
+float on_gearbox_update(void *gearbox, float throttle, float idle, float top,
+                        float engine_speed, std::uint8_t a6, float a7, float a8,
+                        float a9, float a10, float a11, float a12, float a13,
+                        float a14)
 {
     Shared &shared = g_shared;
     shared.calls.fetch_add(1u, std::memory_order_relaxed);
@@ -180,45 +328,90 @@ float on_gearbox_update(void *gearbox, float unused, float throttle, float idle,
     if (g_original == nullptr)
         return 0.0f;
 
+    const auto call_original = [&]() noexcept {
+        return g_original(gearbox, throttle, idle, top, engine_speed, a6, a7, a8,
+                          a9, a10, a11, a12, a13, a14);
+    };
+
+    // Automatic, disabled or faulted off: touch nothing, read nothing, just
+    // run the game's own transmission. This also keeps every traffic car on
+    // the stock path at all times.
+    if (shared.mode.load(std::memory_order_relaxed) != static_cast<int>(vm::Mode::Manual) ||
+        !shared.enabled.load(std::memory_order_relaxed) ||
+        shared.faulted_off.load(std::memory_order_relaxed))
+        return call_original();
+
     vm::Snapshot snapshot;
     if (!read_gearbox_guarded(gearbox, engine_speed, top, snapshot))
-        return g_original(gearbox, unused, throttle, idle, top, engine_speed);
+        return call_original();
     const std::uint64_t tick = shared.tick.load(std::memory_order_relaxed);
     const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(gearbox);
     const bool is_candidate = shared.candidate.load(std::memory_order_relaxed) == address;
 
-    const vm::IdentityInputs inputs{shared.in_vehicle.load(std::memory_order_relaxed),
-                                    shared.throttle_known.load(std::memory_order_relaxed),
-                                    shared.driver_throttle.load(std::memory_order_relaxed)};
-    const vm::IdentityCall call{throttle, snapshot.engaged, snapshot.wanted, engine_speed, top};
-    const vm::IdentityDecision decision = vm::identify(is_candidate, inputs, call);
+    const std::uintptr_t exact = shared.exact_gearbox.load(std::memory_order_relaxed);
+    bool mine = is_candidate;
+    if (exact != 0) {
+        mine = address == exact;
+        if (mine)
+            shared.candidate.store(address, std::memory_order_relaxed);
+    } else if (!shared.in_vehicle.load(std::memory_order_relaxed)) {
+        if (is_candidate)
+            shared.candidate.store(0, std::memory_order_relaxed);
+        bool expected = false;
+        if (shared.finder_busy.compare_exchange_strong(expected, true,
+                                                       std::memory_order_acquire)) {
+            shared.finder.reset();
+            shared.finder_busy.store(false, std::memory_order_release);
+        }
+        mine = false;
+    } else {
+        bool expected = false;
+        if (shared.finder_busy.compare_exchange_strong(expected, true,
+                                                       std::memory_order_acquire)) {
+            const bool throttle_known = shared.throttle_known.load(std::memory_order_relaxed);
+            const float rt = shared.driver_throttle.load(std::memory_order_relaxed);
+            const bool cut = snapshot.engaged != snapshot.wanted ||
+                             (top > 0.0f && engine_speed >= vm::kLimiterShare * top);
+            mine = shared.finder.see(address, throttle, rt, throttle_known, cut, tick);
+            shared.finder_busy.store(false, std::memory_order_release);
+            shared.candidate.store(mine ? address : 0, std::memory_order_relaxed);
+        }
+    }
 
-    if (decision.drop && is_candidate)
-        shared.candidate.store(0, std::memory_order_relaxed);
-
-    const bool mine = decision.is_player;
     if (mine) {
-        shared.candidate.store(address, std::memory_order_relaxed);
         shared.candidate_seen.store(tick, std::memory_order_relaxed);
-        if (snapshot.readable)
+        shared.player_throttle.store(throttle, std::memory_order_relaxed);
+        if (snapshot.readable) {
             publish_snapshot(snapshot);
+            shared.snapshot_gearbox.store(address, std::memory_order_relaxed);
+        }
     }
 
     int held = vm::kNoGear;
+    int lowest = vm::kNoGear;
     if (mine && !shared.faulted_off.load(std::memory_order_relaxed) &&
         shared.enabled.load(std::memory_order_relaxed) &&
         !shared.dry_run.load(std::memory_order_relaxed) && vm::plausible(snapshot) &&
         shared.mode.load(std::memory_order_relaxed) == static_cast<int>(vm::Mode::Manual)) {
         const int selected = shared.selected.load(std::memory_order_relaxed);
-        if (selected >= 0)
+        if (selected >= 0) {
             held = vm::clamp_gear(selected, snapshot.min_gear, snapshot.max_gear);
+            lowest = held;
+            // The stock reverse path needs the lowest allowed gear to stay at
+            // reverse while the car is in first (stop, hold LT, back up). With
+            // reverse = gear the driver selects R explicitly instead.
+            if (!shared.reverse_is_gear.load(std::memory_order_relaxed) &&
+                held == snapshot.first && snapshot.reverse >= 0 &&
+                snapshot.reverse < snapshot.first)
+                lowest = snapshot.reverse;
+        }
     }
 
     if (held < 0)
-        return g_original(gearbox, unused, throttle, idle, top, engine_speed);
+        return call_original();
 
-    const vm::SavedRange saved = vm::hold_gear(gearbox, held);
-    const float result = g_original(gearbox, unused, throttle, idle, top, engine_speed);
+    const vm::SavedRange saved = vm::hold_gear(gearbox, held, lowest);
+    const float result = call_original();
     vm::release_gear(gearbox, saved);
     shared.writes.fetch_add(1u, std::memory_order_relaxed);
     return result;
@@ -249,6 +442,14 @@ bool query_bool(std::uint64_t native_hash, const vise::NativeHandle &ped) noexce
     return call.ctx.returns[0] != 0u;
 }
 
+bool query_bool0(std::uint64_t native_hash) noexcept
+{
+    vise::NativeCall call;
+    if (g_host.invoke_native(native_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return false;
+    return call.ctx.returns[0] != 0u;
+}
+
 float query_speed(const vise::NativeHandle &entity) noexcept
 {
     vise::NativeCall call;
@@ -260,6 +461,157 @@ float query_speed(const vise::NativeHandle &entity) noexcept
     float speed = 0.0f;
     std::memcpy(&speed, &bits, sizeof speed);
     return speed;
+}
+
+bool query_vehicle(const vise::NativeHandle &ped, vise::NativeHandle &vehicle) noexcept
+{
+    vise::NativeCall call;
+    if (!call.push_handle(ped) || !call.push_i32(0))
+        return false;
+    if (g_host.invoke_native(kGetVehiclePedIsUsing, call) != VISE_OK ||
+        call.ctx.return_count < 2u)
+        return false;
+    vehicle.lo = call.ctx.returns[0];
+    vehicle.hi = call.ctx.returns[1];
+    return vehicle.valid();
+}
+
+// Exact player-vehicle -> gearbox mapping. `vehicle+0x9C` is the vehicle's ECS
+// handle; the powertrain component getter turns it into the component the
+// drivetrain update holds in r14, and `[component+0x2A8]` is the gearbox the
+// update is called with. If any link is missing or does not look like a
+// gearbox, exact mode is off and the scored finder remains the fallback.
+void update_exact_gearbox(const vise::NativeHandle &ped, bool in_vehicle) noexcept
+{
+    Shared &shared = g_shared;
+    const auto log_once = [&](const char *stage, std::uintptr_t a, std::uintptr_t b,
+                              std::uintptr_t c, std::uintptr_t d) {
+        const std::uint64_t now = shared.tick.load(std::memory_order_relaxed);
+        if (now - shared.last_exact_log < 60)
+            return;
+        shared.last_exact_log = now;
+        char line[320];
+        std::snprintf(line, sizeof line,
+                      "vise-manuals: exact %s base=0x%llx a=0x%llx b=0x%llx c=0x%llx "
+                      "d=0x%llx",
+                      stage, static_cast<unsigned long long>(g_image_base),
+                      static_cast<unsigned long long>(a),
+                      static_cast<unsigned long long>(b),
+                      static_cast<unsigned long long>(c),
+                      static_cast<unsigned long long>(d));
+        g_host.log(VISE_LOG_WARN, line);
+    };
+
+    if (!in_vehicle || !ped.valid() || g_image_base == 0 || !g_host.has_natives()) {
+        if (shared.exact_gearbox.exchange(0) != 0)
+            g_host.log(VISE_LOG_INFO, "vise-manuals: exact gearbox cleared");
+        shared.player_vehicle.store(0);
+        shared.last_vehicle_lo = 0;
+        shared.last_vehicle_hi = 0;
+        shared.last_exact = 0;
+        return;
+    }
+
+    vise::NativeHandle vehicle_handle{};
+    if (!query_vehicle(ped, vehicle_handle)) {
+        shared.exact_gearbox.store(0);
+        shared.player_vehicle.store(0);
+        shared.last_vehicle_lo = 0;
+        shared.last_vehicle_hi = 0;
+        shared.last_exact = 0;
+        log_once("no-handle", ped.lo, ped.hi, 0, 0);
+        return;
+    }
+
+    const std::uintptr_t exact = shared.exact_gearbox.load(std::memory_order_relaxed);
+    if (exact != 0 && vehicle_handle.lo == shared.last_vehicle_lo &&
+        vehicle_handle.hi == shared.last_vehicle_hi)
+        return;
+
+    using ResolveGuidFn = void *(*)(const void *);
+    using GetHandlingFn = void *(*)(std::uint32_t);
+
+    auto resolve = reinterpret_cast<ResolveGuidFn>(g_image_base + kResolveGuidRva);
+    void *vehicle = resolve(&vehicle_handle);
+
+    std::uint32_t ecs = 0;
+    if (vehicle != nullptr && readable_memory(vehicle, kEcsHandleOffset + sizeof ecs))
+        std::memcpy(&ecs, static_cast<const std::uint8_t *>(vehicle) + kEcsHandleOffset,
+                    sizeof ecs);
+
+    void *handling = nullptr;
+    if (ecs != 0) {
+        auto get_handling = reinterpret_cast<GetHandlingFn>(
+            g_image_base + kHandlingComponentRva);
+        handling = get_handling(ecs);
+    }
+    const std::uintptr_t gearbox =
+        handling != nullptr ? reinterpret_cast<std::uintptr_t>(handling) + kGearboxInHandling
+                            : 0;
+
+    vm::Snapshot snapshot;
+    const bool gearbox_readable =
+        gearbox != 0 && readable_memory(reinterpret_cast<void *>(gearbox), 0x100);
+    const bool snapshot_ok =
+        gearbox_readable &&
+        read_gearbox_guarded(reinterpret_cast<void *>(gearbox), 0.0f, 0.0f, snapshot);
+    const bool valid = snapshot_ok && vm::plausible(snapshot);
+
+    if (!valid) {
+        const std::uint64_t now = shared.tick.load(std::memory_order_relaxed);
+        if (now - shared.last_exact_log >= 60) {
+            shared.last_exact_log = now;
+            char line[560];
+            std::snprintf(
+                line, sizeof line,
+                "vise-manuals: exact fail veh=0x%llx ecs=0x%x handling=0x%llx "
+                "gearbox=0x%llx rd=%d ok=%d cnt=%d min=%d max=%d eng=%d want=%d "
+                "first=%d rev=%d h=%d r=%d",
+                static_cast<unsigned long long>(
+                    reinterpret_cast<std::uintptr_t>(vehicle)),
+                static_cast<unsigned int>(ecs),
+                static_cast<unsigned long long>(
+                    reinterpret_cast<std::uintptr_t>(handling)),
+                static_cast<unsigned long long>(gearbox), gearbox_readable ? 1 : 0,
+                snapshot_ok ? 1 : 0, snapshot.count, snapshot.min_gear, snapshot.max_gear,
+                snapshot.engaged, snapshot.wanted, snapshot.first, snapshot.reverse,
+                snapshot.handling_ok ? 1 : 0, snapshot.ratios_ok ? 1 : 0);
+            g_host.log(VISE_LOG_WARN, line);
+        }
+    }
+
+    if (valid) {
+        if (shared.exact_gearbox.exchange(gearbox) != gearbox) {
+            char line[256];
+            std::snprintf(line, sizeof line,
+                          "vise-manuals: exact gearbox 0x%llx (C10 0x%llx + 0x10) from "
+                          "the player's vehicle 0x%llx",
+                          static_cast<unsigned long long>(gearbox),
+                          static_cast<unsigned long long>(
+                              reinterpret_cast<std::uintptr_t>(handling)),
+                          static_cast<unsigned long long>(
+                              reinterpret_cast<std::uintptr_t>(vehicle)));
+            g_host.log(VISE_LOG_INFO, line);
+            bool expected = false;
+            if (shared.finder_busy.compare_exchange_strong(expected, true,
+                                                           std::memory_order_acquire)) {
+                shared.finder.reset();
+                shared.finder_busy.store(false, std::memory_order_release);
+            }
+        }
+        shared.player_vehicle.store(reinterpret_cast<std::uintptr_t>(vehicle));
+        shared.candidate.store(gearbox);
+        shared.candidate_seen.store(shared.tick.load(std::memory_order_relaxed));
+        shared.last_exact = gearbox;
+    } else {
+        if (shared.exact_gearbox.exchange(0) != 0)
+            g_host.log(VISE_LOG_WARN,
+                       "vise-manuals: exact gearbox unavailable; using the scored finder");
+        shared.player_vehicle.store(0);
+        shared.last_exact = 0;
+    }
+    shared.last_vehicle_lo = vehicle_handle.lo;
+    shared.last_vehicle_hi = vehicle_handle.hi;
 }
 
 // ---------------------------------------------------------------------------
@@ -316,6 +668,10 @@ void VISE_CALL on_input(void *, vise_str_view_t, vise_str_view_t payload) noexce
     }
 
     bool flag = false;
+    if (vm::jsonlite::get_bool(json, "ui_open", flag))
+        g_shared.ui_open.store(flag);
+    if (vm::jsonlite::get_bool(json, "forget_car", flag))
+        g_shared.pending_forget.store(flag);
     if (vm::jsonlite::get_bool(json, "manual", flag))
         g_shared.pending_mode.store(flag ? 1 : 0);
 }
@@ -342,32 +698,46 @@ const char *refusal_name(vm::ShiftOutcome outcome) noexcept
 }
 
 void emit_telemetry(const vm::Snapshot &snapshot, bool valid,
-                    vm::ShiftOutcome refusal) noexcept
+                    vm::ShiftOutcome refusal, bool ui_blocked) noexcept
 {
     const bool manual = g_shared.mode.load() == static_cast<int>(vm::Mode::Manual);
     const int selected = g_shared.selected.load();
-    const int engaged = valid ? snapshot.engaged : -1;
-    const int wanted = valid ? snapshot.wanted : -1;
-    const int gears = valid ? snapshot.count : 0;
-    const int reverse = valid ? snapshot.reverse : -1;
-    const double rpm = valid ? static_cast<double>(vm::rpm_from_rads(snapshot.engine_speed)) : 0.0;
-    const double redline = valid ? static_cast<double>(vm::rpm_from_rads(snapshot.top)) : 0.0;
-    const double ratio = valid ? static_cast<double>(snapshot.ratio_engaged) : 0.0;
+    const bool readable = snapshot.readable;
+    const int engaged = readable ? snapshot.engaged : -1;
+    const int wanted = readable ? snapshot.wanted : -1;
+    const int gears = readable ? snapshot.count : 0;
+    const int reverse = readable ? snapshot.reverse : -1;
+    const int min_gear = readable ? snapshot.min_gear : -1;
+    const int max_gear = readable ? snapshot.max_gear : -1;
+    const int first = readable ? snapshot.first : -1;
+    const double rpm = readable ? static_cast<double>(vm::rpm_from_rads(snapshot.engine_speed)) : 0.0;
+    const double redline = readable ? static_cast<double>(vm::rpm_from_rads(snapshot.top)) : 0.0;
+    const double ratio = readable ? static_cast<double>(snapshot.ratio_engaged) : 0.0;
 
     const bool refused = refusal != vm::ShiftOutcome::None && refusal != vm::ShiftOutcome::Ok;
     const char *reason = refused ? refusal_name(refusal) : "";
 
-    char buffer[640];
+    char buffer[1024];
     std::snprintf(buffer, sizeof buffer,
-                  "{\"in_vehicle\":%s,\"identified\":%s,\"valid\":%s,\"manual\":%s,"
-                  "\"enabled\":%s,\"dry_run\":%s,\"gear\":%d,\"engaged\":%d,\"wanted\":%d,"
-                  "\"gears\":%d,\"reverse\":%d,\"rpm\":%.0f,\"redline\":%.0f,"
-                  "\"ratio\":%.3f,\"speed\":%.2f,\"refused\":%s,\"reason\":\"%s\"}",
+                  "{\"in_vehicle\":%s,\"identified\":%s,\"valid\":%s,\"readable\":%s,"
+                  "\"manual\":%s,\"enabled\":%s,\"dry_run\":%s,\"ui_blocked\":%s,"
+                  "\"gear\":%d,"
+                  "\"engaged\":%d,\"wanted\":%d,\"gears\":%d,\"reverse\":%d,"
+                  "\"min\":%d,\"max\":%d,\"first\":%d,\"rpm\":%.0f,\"redline\":%.0f,"
+                  "\"ratio\":%.3f,\"speed\":%.2f,\"throttle\":%.2f,"
+                  "\"call_throttle\":%.2f,\"throttle_known\":%s,"
+                  "\"refused\":%s,\"reason\":\"%s\"}",
                   g_shared.in_vehicle.load() ? "true" : "false",
                   g_shared.candidate.load() != 0 ? "true" : "false", valid ? "true" : "false",
-                  manual ? "true" : "false", g_shared.enabled.load() ? "true" : "false",
-                  g_shared.dry_run.load() ? "true" : "false", selected, engaged, wanted, gears,
-                  reverse, rpm, redline, ratio, static_cast<double>(g_shared.player_speed),
+                  readable ? "true" : "false", manual ? "true" : "false",
+                  g_shared.enabled.load() ? "true" : "false",
+                  g_shared.dry_run.load() ? "true" : "false",
+                  ui_blocked ? "true" : "false", selected, engaged, wanted, gears,
+                  reverse, min_gear, max_gear, first, rpm, redline, ratio,
+                  static_cast<double>(g_shared.player_speed),
+                  static_cast<double>(g_shared.driver_throttle.load()),
+                  static_cast<double>(g_shared.player_throttle.load()),
+                  g_shared.throttle_known.load() ? "true" : "false",
                   refused ? "true" : "false", reason);
 
     g_host.emit_event(kTelemetryEvent, buffer, VISE_EVENT_EMIT_NONE);
@@ -376,10 +746,44 @@ void emit_telemetry(const vm::Snapshot &snapshot, bool valid,
 // ---------------------------------------------------------------------------
 // Tick
 // ---------------------------------------------------------------------------
+void emit_raw_shift_input() noexcept
+{
+    if (g_get_raw_state == nullptr || !g_has_events)
+        return;
+    struct RawState {
+        std::uint32_t packet;
+        std::uint16_t buttons;
+        std::uint8_t left_trigger;
+        std::uint8_t right_trigger;
+        std::int16_t left_x;
+        std::int16_t left_y;
+        std::int16_t right_x;
+        std::int16_t right_y;
+    } state{};
+    if (g_get_raw_state(0, &state) != 0)
+        return;
+    Shared &shared = g_shared;
+    const bool b = (state.buttons & 0x2000u) != 0;
+    const bool x = (state.buttons & 0x4000u) != 0;
+    const bool b_just = b && !shared.raw_b;
+    const bool x_just = x && !shared.raw_x;
+    shared.raw_b = b;
+    shared.raw_x = x;
+    char buffer[96];
+    std::snprintf(buffer, sizeof buffer,
+                  "{\"b_down\":%s,\"b_just\":%s,\"x_down\":%s,\"x_just\":%s}",
+                  b ? "true" : "false", b_just ? "true" : "false",
+                  x ? "true" : "false", x_just ? "true" : "false");
+    g_host.emit_event(kRawInputEvent, buffer, VISE_EVENT_EMIT_NONE);
+}
+
 void VISE_CALL on_tick(void *, double dt_seconds)
 {
     Shared &shared = g_shared;
     const std::uint64_t tick = shared.tick.fetch_add(1u, std::memory_order_relaxed) + 1u;
+
+    emit_raw_shift_input();
+    const bool paused = g_host.has_natives() && query_bool0(kGetPauseStateFlags);
 
     // Where the player is, by the game's own word.
     vise::NativeHandle ped{};
@@ -394,11 +798,14 @@ void VISE_CALL on_tick(void *, double dt_seconds)
     }
     shared.in_vehicle.store(in_vehicle);
     shared.player_speed = speed;
+    update_exact_gearbox(ped, in_vehicle);
 
     if (!in_vehicle && shared.last_in_vehicle) {
         shared.selector.clear_selection();
         shared.selected.store(vm::kNoGear);
         shared.candidate.store(0);
+        shared.force_first_gear = false;
+        shared.manual_init_pending = false;
     }
     shared.last_in_vehicle = in_vehicle;
 
@@ -411,16 +818,82 @@ void VISE_CALL on_tick(void *, double dt_seconds)
         tick - shared.candidate_seen.load(std::memory_order_relaxed) > vm::kStaleTicks)
         shared.candidate.store(0);
 
+    if (shared.pending_forget.exchange(false, std::memory_order_relaxed)) {
+        shared.candidate.store(0);
+        shared.candidate_seen.store(0);
+        shared.selector.clear_selection();
+        shared.selected.store(vm::kNoGear);
+        bool expected = false;
+        if (shared.finder_busy.compare_exchange_strong(expected, true,
+                                                       std::memory_order_acquire)) {
+            shared.finder.reset();
+            shared.finder_busy.store(false, std::memory_order_release);
+        } else {
+            shared.pending_forget.store(true, std::memory_order_relaxed);
+        }
+    }
+
     vm::Snapshot snapshot;
-    const bool valid = read_snapshot(snapshot) && vm::plausible(snapshot);
+    std::uint32_t snapshot_seq = 0;
+    const bool valid = read_snapshot(snapshot, &snapshot_seq) && vm::plausible(snapshot);
 
     const int requested_mode = shared.pending_mode.exchange(-1);
     if (requested_mode >= 0) {
-        shared.selector.set_mode(
-            requested_mode != 0 ? vm::Mode::Manual : vm::Mode::Auto, snapshot);
+        const bool want_manual = requested_mode != 0;
+        const vm::Mode wanted = want_manual ? vm::Mode::Manual : vm::Mode::Auto;
+        // The script re-sends its settings every few seconds; only a real
+        // change may reset the selection or wait for a fresh snapshot.
+        if (shared.selector.mode() != wanted) {
+            // Automatic bypasses the detour, so any snapshot we still hold is
+            // from the last manual session. Wait for a snapshot published after
+            // this mode switch before choosing the gear.
+            shared.selector.set_mode(wanted, vm::Snapshot{});
+            shared.force_first_gear = false;
+            shared.manual_init_pending = want_manual;
+            if (want_manual)
+                shared.manual_init_seq = shared.snap_seq.load(std::memory_order_acquire);
+            g_host.log(VISE_LOG_INFO, want_manual
+                                          ? "vise-manuals: manual mode"
+                                          : "vise-manuals: automatic mode (pass-through)");
+        }
     }
-    if (in_vehicle)
-        shared.selector.adopt_if_needed(snapshot);
+
+    // A new car always starts from the lowest forward gear in manual, never
+    // from whatever gear the previous car (or the new car's automatic box)
+    // happened to be in. Wait for a snapshot published by that car's gearbox.
+    const std::uintptr_t exact_now = shared.exact_gearbox.load(std::memory_order_relaxed);
+    if (exact_now != shared.last_car_exact) {
+        shared.last_car_exact = exact_now;
+        if (exact_now != 0 && shared.selector.mode() == vm::Mode::Manual) {
+            shared.selector.clear_selection();
+            shared.force_first_gear = true;
+            shared.manual_init_pending = true;
+            shared.manual_init_seq = shared.snap_seq.load(std::memory_order_acquire);
+        } else if (shared.selector.mode() != vm::Mode::Manual) {
+            shared.force_first_gear = false;
+            shared.manual_init_pending = false;
+        }
+    }
+
+    if (in_vehicle) {
+        if (shared.manual_init_pending) {
+            const std::uintptr_t published =
+                shared.snapshot_gearbox.load(std::memory_order_relaxed);
+            const bool fresh = valid && published != 0 &&
+                               (exact_now == 0 || published == exact_now) &&
+                               snapshot_seq != shared.manual_init_seq;
+            if (fresh) {
+                if (shared.force_first_gear)
+                    shared.selector.reset_to_first(snapshot);
+                else
+                    shared.selector.adopt_if_needed(snapshot);
+                shared.manual_init_pending = false;
+                shared.force_first_gear = false;
+            }
+        } else {
+            shared.selector.adopt_if_needed(snapshot);
+        }
+    }
 
     const int shift = shared.pending_shift.exchange(0);
     vm::ShiftResult result;
@@ -436,6 +909,16 @@ void VISE_CALL on_tick(void *, double dt_seconds)
 
     shared.mode.store(static_cast<int>(shared.selector.mode()));
     shared.selected.store(shared.selector.selected());
+    // One UI-blocking criterion shared by B/X passthrough and the HUD: pause,
+    // map, phone (reported through ui_open) and the VISE overlay menu.
+    const bool ui_blocked =
+        paused || shared.ui_open.load(std::memory_order_relaxed) || g_host.is_menu_open();
+    update_input_suppress(in_vehicle &&
+                          shared.mode.load(std::memory_order_relaxed) ==
+                              static_cast<int>(vm::Mode::Manual) &&
+                          shared.enabled.load(std::memory_order_relaxed) &&
+                          !shared.faulted_off.load(std::memory_order_relaxed) &&
+                          !ui_blocked && g_has_events);
 
     if (outcome != vm::ShiftOutcome::None && outcome != vm::ShiftOutcome::Ok) {
         shared.refusal = outcome;
@@ -447,10 +930,15 @@ void VISE_CALL on_tick(void *, double dt_seconds)
             shared.refusal = vm::ShiftOutcome::None;
     }
 
+    if (ui_blocked != shared.last_ui_blocked) {
+        shared.last_ui_blocked = ui_blocked;
+        shared.since_telemetry = kTelemetryInterval; // hide/show the HUD at once
+    }
+
     shared.since_telemetry += dt_seconds;
     if (shared.since_telemetry >= kTelemetryInterval) {
         shared.since_telemetry = 0.0;
-        emit_telemetry(snapshot, valid, shared.refusal);
+        emit_telemetry(snapshot, valid, shared.refusal, ui_blocked);
     }
 
     const std::uint32_t faults = shared.faults.load(std::memory_order_relaxed);
@@ -534,7 +1022,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1 *host, vise_plugin_info_v1 *info)
         return status;
     if (g_started)
         return VISE_ERR_ALREADY_REGISTERED;
-    if (const auto status = vise::fill_info(info, "vise-manuals", "0.1.0", "gneel");
+    if (const auto status = vise::fill_info(info, "vise-manuals", "0.1.2", "gneel");
         status != VISE_OK)
         return status;
 
@@ -543,6 +1031,12 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1 *host, vise_plugin_info_v1 *info)
     info->abi_minor = 1;
 
     g_host = api;
+    g_has_events = api.has_events();
+    vise_target_image_info_v1 image{};
+    image.size = sizeof image;
+    if (api.target_image(&image) == VISE_OK)
+        g_image_base = static_cast<std::uintptr_t>(image.base_address);
+    attach_input_suppress();
 
     if (const char *value = std::getenv("VISE_MANUALS_LOG"))
         g_logging = value[0] == '1';
@@ -600,6 +1094,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1 *host)
     // VISE removed the hook before calling this. A call already inside the
     // detour still finishes there, so the state stays alive; it only uses
     // atomics and g_original, both valid for the life of the process.
+    update_input_suppress(false);
     (void)g_host.unregister_tick(g_tick);
     if (vise_handle_valid(g_settings_sub))
         (void)g_host.unsubscribe_event(g_settings_sub);

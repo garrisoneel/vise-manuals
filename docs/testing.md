@@ -71,8 +71,10 @@ vise-manuals: car=yes gearbox=0x000001A2B3C4D5E0 gear=2 engaged=2 wanted=2 rpm=2
 What to check:
 
 - `car=yes` only while sitting in a vehicle (not on foot, not in a bike menu).
-- `gearbox=` fills in within a second or two of driving, and stops changing. If
-  it keeps switching between addresses, the throttle match is not holding.
+- The log prints `vise-manuals: exact gearbox 0x... (C10 0x... + 0x10) from the
+  player's vehicle 0x...` when you sit in a car, and it stays the same address
+  for that car. If instead you see `exact fail ...`, the exact link broke and
+  the log shows which pointer/step failed.
 - `gear=` follows your shift taps, `engaged=`/`wanted=` follow the game's own
   shifts, `rpm=` tracks the tach.
 - `writes=0` — dry run never touches the box.
@@ -93,20 +95,26 @@ importance:
    and the car's own shift feel (torque cut, clutch) is unchanged.
 3. **Too-early upshift bogs**, holding a gear through a corner works, and a
    downshift brings the revs up.
-4. **A refused downshift** (try 5th → 1st at speed) flashes the display red and
-   leaves the gear alone.
-5. **Automatic is untouched.** B+X back to AUTO and the car drives exactly as
-   before, including stock kickdown.
-6. **LT is only ever a brake.** Stop in 1st and hold LT: the car brakes and
-   stays in 1st. It does not creep backwards.
-7. **Reverse is a gear.** Stop, tap down from 1st → `R` on the display, then RT
-   drives backwards. This is the behaviour most likely to need adjustment: if R
-   will not engage, or engages but RT does nothing, set `reverse = stock` in the
-   menu and report what you saw.
-8. **Traffic and other cars are normal.** No traffic car should ever hold a gear.
-9. **Electric/no-gear vehicles** are left alone (`gears` in telemetry, and no
-   writes in the log).
-10. **On foot nothing changes**, and no shift taps are taken while walking.
+4. **Downshifts are left to the game.** Try 5th → 1st at speed: the gear is
+   selected and the game's own rev limiter decides what happens; there is no
+   mod-side refusal.
+5. **Automatic is untouched.** B+X back to AUTO and the car shifts and kickdowns
+   exactly as stock; traffic cars shift normally too. The gear card hides in
+   auto and on foot, and shows only the gear number in manual.
+6. **Changing cars resets the gear.** While in manual, exit and enter another
+   car (even one moving in 3rd): the new car starts in 1st / its lowest allowed
+   forward gear.
+7. **LT is stock reverse.** Stop in 1st and hold LT: with the default
+   `reverse = stock`, the car backs up as in the base game. While moving, LT is
+   still only a brake.
+8. **Reverse as a gear (opt-in).** Set `reverse = gear`, stop, tap down from
+   1st → `R` on the display, then RT drives backwards. This is the experimental
+   path; stock is the proven one. If R will not engage, or engages but RT does
+   nothing, report the HUD and `engaged` values.
+9. **Traffic and other cars are normal.** No traffic car should ever hold a gear.
+10. **Electric/no-gear vehicles** are left alone (`gears` in telemetry, and no
+    writes in the log).
+11. **On foot nothing changes**, and no shift taps are taken while walking.
 
 ### 3. Leaving the car
 

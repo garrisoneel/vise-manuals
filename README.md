@@ -22,8 +22,8 @@ Only **your** car is touched. Traffic drives as normal.
                  └──────────────┬───────────────┘
                                 │  event bus (ABI 1.3)
                  ┌──────────────┴───────────────┐
-                 │  vise-manuals.asi (C++20)    │  gear choice, over-rev guard,
-                 │  VISE hook, ABI 1.6          │  the per-step gear clamp
+                 │  vise-manuals.asi (C++20)    │  exact car→gearbox link,
+                 │  VISE hook, ABI 1.6          │  per-step gear clamp, auto bypass
                  └──────────────┬───────────────┘
                                 │  detour on the gearbox update
                  ┌──────────────┴───────────────┐
@@ -42,20 +42,30 @@ Only **your** car is touched. Traffic drives as normal.
 | **LT** | Brake, always. It never shifts and never reverses |
 | **RT** | Throttle. In reverse gear it drives backwards |
 
-- **Reverse is a gear.** From 1st, tap down while the car is (nearly) stopped and
-  you select **R**. Then RT drives backwards. LT is brake only — stopping in 1st
-  and holding LT no longer reverses the car.
-- A downshift that would take the engine past ~115% of the redline is refused;
-  the gear display flashes red.
+- **Reverse is stock by default.** Stop in 1st and hold LT, as in the base game.
+  Optionally set `reverse = gear`: tap down from 1st while the car is (nearly)
+  stopped and you select **R**; then RT drives backwards, and LT is brake only.
+  Reverse-as-a-gear is the experimental path; stock is the proven one.
+- A downshift is always accepted; the game's own rev limiter decides what
+  happens (there is no mod-side over-rev block).
 - Mission/script gear limits win: a gear the game does not allow right now is not
   held.
+- Changing cars while in manual resets the selection to the new car's lowest
+  forward gear (normally 1st).
 - Electric cars and anything without gears are left alone.
 - On foot nothing changes; the mod only acts while you are sitting in a vehicle.
+- Automatic is a pure pass-through: the gearbox hook reads and writes nothing in
+  auto, so stock shifting (and traffic) is untouched.
 
-The pad's B and X are also the game's own car actions, so a tap does both: shift,
-and whatever the game does with that button. If that bothers you, set the pad
-shift mode to `dpad` or `none` in the mod's menu and use the keyboard, or keep
-`b_x` and accept it. See **Settings**.
+While driving manual, B and X are masked from the game through VISE's xinput
+bridge so taps do not trigger the game's own car actions. In the pause menu,
+phone, map and VISE menus they are released and menu presses do not shift. If
+you prefer the D-pad or keyboard, use the `pad_shift` setting below.
+
+The HUD is a compact GTA VI-inspired glass card that shows only the selected
+gear number, and only while driving manual in a car. It is hidden in automatic,
+on foot, and whenever the pause menu, map, phone or VISE menus are open (the
+same gate that releases B/X back to the game).
 
 ## Settings
 
@@ -67,19 +77,19 @@ VISE Manuals**:
 | `enabled` | on | Master switch for the gearbox hook's effect |
 | `start_manual` | off | Start in manual instead of automatic |
 | `pad_shift` | `b_x` | `b_x`, `dpad` or `none` |
-| `hud` | on | Gear / mode / rev display |
+| `hud` | on | Gear-number card while driving manual (hidden in automatic and on foot) |
 | `hud_corner` | `br` | `br`, `bl`, `tr`, `tl` |
-| `reverse` | `gear` | `gear` = R is a selectable gear; `stock` = leave reverse to the game (stopping in 1st and holding LT reverses) |
-| `over_rev_percent` | 115 | Refuse a downshift above this share of the redline |
+| `input_debug` | off | Top-left diagnostic strip for testing (off by default; toggle in the menu) |
+| `reverse` | `stock` | `stock` = leave reverse to the game (stopping in 1st and holding LT reverses); `gear` = R is a selectable gear |
 
 Environment variables, for a first look before any config exists:
 
 | Variable | Effect |
 | :--- | :--- |
-| `VISE_MANUALS_LOG=1` | One line a second: the gearbox found, the held gear, the throttle match |
+| `VISE_MANUALS_LOG=1` | One line a second: the exact gearbox found, the held gear, the throttle |
 | `VISE_MANUALS_DRY_RUN=1` | Identify and log, never write to the gearbox |
 | `VISE_MANUALS_START_MANUAL=1` | Start in manual |
-| `VISE_MANUALS_REVERSE=stock` | Leave reverse to the game |
+| `VISE_MANUALS_REVERSE=gear` | Select R as a gear instead of the stock brake-to-reverse |
 
 ## Install
 
@@ -88,9 +98,9 @@ Two shapes, one source tree.
 **Package (VISE with `packages` support).** Copy the folder so the runner has
 `packages/vise_manuals/vise.mod.json` plus its `scripts/` and `plugins/`.
 
-**Flat (any VISE 0.5.x).** Copy the contents of the flat zip's `bin/` into the
-runner's `scripts/` and `plugins/` folders:
-`scripts/vise_manuals.luau`, `scripts/vise_manuals/*`, `plugins/vise-manuals.asi`.
+**Flat (any VISE 0.5.x).** Merge the flat zip's `bin/` into the runner's
+`bin/`: `scripts/vise_manuals.luau`, `scripts/lib/vise_manuals/*`,
+`scripts/assets/vise_manuals/*`, `plugins/vise-manuals.asi`.
 
 The release builder emits both from the same sources:
 
@@ -122,18 +132,19 @@ cmake --build native/build-linux && ctest --test-dir native/build-linux --output
 
 ## Status
 
-- The gearbox mechanism, the over-rev guard and the gear-selection logic are
-  covered by host tests (`native/tests/`). They run on Linux and Windows.
-- **In-game** verification is the open item: the hook's target address and the
-  gearbox field offsets come from the reference work on build `1.0.2.1`
-  (Manual-6, GPL-3.0, itself derived from VIctory) and are cross-checked by the
-  plugin before it writes anything. If the build, the hook bytes or the gearbox
-  fields do not look exactly as expected, the plugin logs why and does nothing.
-- Reverse-by-gear (selecting R and driving with RT) is the behaviour that most
-  needs a live test. `reverse = stock` restores the game's own reverse for a
-  comparison run.
+- **In game:** the exact player vehicle → gearbox link works and manual gear
+  holding works through the game's own gearbox update. Automatic is a pure
+  pass-through. See [`docs/current-state.md`](docs/current-state.md) for the
+  verified address chain, the exact hook ABI and what is still open.
+- The gearbox mechanism and gear-selection logic are covered by host tests
+  (`native/tests/`). In-game fields, the hook target and the gearbox pointer
+  chain are guarded and validated before any write; if the build, hook bytes or
+  gearbox fields do not look right, the plugin logs why and does nothing.
+- Reverse is stock by default (stop in 1st, hold LT). Reverse-by-gear
+  (`reverse = gear`, select R and drive with RT) remains experimental.
 
-See `SPEC.md` for the mechanism and `docs/testing.md` for the in-game checklist.
+See `SPEC.md` for the mechanism, `docs/current-state.md` for the verified
+current state and `docs/testing.md` for the in-game checklist.
 
 ## Credits and licence
 

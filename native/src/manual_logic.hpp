@@ -9,7 +9,10 @@
  * using its clutch, timers, torque cut and limiter.
  */
 
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 namespace vm {
@@ -54,6 +57,7 @@ struct Snapshot {
     int first = 0;
 
     float ratio_engaged = 0.0f;
+    float throttle = 0.0f;     // the gearbox's own smoothed throttle, 0..1
     float engine_speed = 0.0f; // rad/s
     float top = 0.0f;          // engine top speed, rad/s
     float ratios[kMaxGears] = {};
@@ -64,32 +68,25 @@ struct Snapshot {
 // A snapshot is only trusted if it looks like a real car gearbox. A wrong offset
 // on another build must never be written to, so the check is deliberately
 // strict and cheap.
+// The write guard: the reference's `sane` checks, plus a readable ratio table.
+// `wanted`, the handling pointer and the engine/ratio values are not part of
+// it. They can be sentinels or zero while the game is between gears or a car is
+// starting, and rejecting the box for them left real cars unheld. The over-rev
+// guard already ignores a target with no usable ratio.
 inline bool plausible(const Snapshot &s) noexcept
 {
-    if (!s.readable || !s.handling_ok || !s.ratios_ok)
+    if (!s.readable || !s.ratios_ok)
         return false;
     if (s.count < 2 || s.count > kMaxGears)
         return false;
     if (s.min_gear < 0 || s.max_gear < s.min_gear || s.max_gear >= s.count)
         return false;
-    if (!s.is_valid_gear(s.engaged) || !s.is_valid_gear(s.wanted))
+    if (!s.is_valid_gear(s.engaged))
+        return false;
+    if (!s.is_valid_gear(s.first))
         return false;
     if (s.reverse != kNoGear && !s.is_valid_gear(s.reverse))
         return false;
-    if (!std::isfinite(s.ratio_engaged))
-        return false;
-    const float magnitude = std::fabs(s.ratio_engaged);
-    if (magnitude < 0.01f || magnitude > 30.0f)
-        return false;
-    if (!std::isfinite(s.top) || s.top <= 0.0f || s.top > 4000.0f)
-        return false;
-    if (!std::isfinite(s.engine_speed) || s.engine_speed < 0.0f ||
-        s.engine_speed > 4000.0f)
-        return false;
-    for (int i = 0; i < s.count; ++i) {
-        if (!std::isfinite(s.ratios[i]) || std::fabs(s.ratios[i]) > 30.0f)
-            return false;
-    }
     return true;
 }
 
@@ -97,9 +94,12 @@ inline bool plausible(const Snapshot &s) noexcept
 // allowed gear. `first` is not trusted for this; the clamp fields are.
 inline int lowest_forward(const Snapshot &s) noexcept
 {
-    if (s.reverse != kNoGear && s.reverse + 1 > s.min_gear)
-        return s.reverse + 1;
-    return s.min_gear;
+    int low = (s.reverse != kNoGear) ? s.reverse + 1 : s.first;
+    if (low < s.min_gear)
+        low = s.min_gear;
+    if (low > s.max_gear)
+        low = s.max_gear;
+    return low;
 }
 
 inline float ratio_of(const Snapshot &s, int gear) noexcept
@@ -118,6 +118,18 @@ inline int clamp_gear(int gear, int lo, int hi) noexcept
     if (gear > hi)
         return hi;
     return gear;
+}
+
+// Manual mode starts from the gear in the box, but never from reverse or a
+// neutral index below first: a car at rest is put in its lowest forward gear.
+// Reverse is selected deliberately, not inherited from the game's stock state.
+inline int manual_start_gear(const Snapshot &s) noexcept
+{
+    const int low = lowest_forward(s);
+    int gear = s.engaged;
+    if (gear < low)
+        gear = low;
+    return clamp_gear(gear, s.min_gear, s.max_gear);
 }
 
 // Would dropping into `target` take the engine past `percent` of the redline?
@@ -181,7 +193,16 @@ class Selector {
             return;
         }
         if (selected_ == kNoGear && plausible(s))
-            selected_ = clamp_gear(s.engaged, s.min_gear, s.max_gear);
+            selected_ = manual_start_gear(s);
+    }
+
+    // A new car starts in its lowest forward gear (normally 1st), never in the
+    // gear the old car or the new car's own automatic happened to be in.
+    void reset_to_first(const Snapshot &s) noexcept
+    {
+        if (mode_ != Mode::Manual || !plausible(s))
+            return;
+        selected_ = lowest_forward(s);
     }
 
     // The game may have allowed a different range since we last looked (a mission
@@ -192,7 +213,7 @@ class Selector {
         if (mode_ != Mode::Manual || !plausible(s))
             return;
         if (selected_ == kNoGear) {
-            selected_ = clamp_gear(s.engaged, s.min_gear, s.max_gear);
+            selected_ = manual_start_gear(s);
             return;
         }
         if (selected_ < s.min_gear || selected_ > s.max_gear)
@@ -222,6 +243,7 @@ class Selector {
     ShiftResult down(const Snapshot &s, float speed_mps, bool reverse_is_gear,
                      float over_rev_percent) noexcept
     {
+        (void)over_rev_percent; // kept for API compatibility; the game's own limiter decides
         ShiftResult result;
         if (mode_ != Mode::Manual || selected_ == kNoGear || !plausible(s))
             return result;
@@ -237,10 +259,6 @@ class Selector {
 
         if (selected_ > low) {
             const int target = selected_ - 1;
-            if (over_revs(s, target, over_rev_percent)) {
-                result.outcome = ShiftOutcome::RefusedOverRev;
-                return result;
-            }
             if (target < s.min_gear) {
                 result.outcome = ShiftOutcome::RefusedLimit;
                 return result;
@@ -352,5 +370,139 @@ inline IdentityDecision identify(bool is_candidate, const IdentityInputs &in,
     }
     return out;
 }
+
+// ---------------------------------------------------------------------------
+// Scored player finder (the Manual-6 model)
+// ---------------------------------------------------------------------------
+// The simple `identify` above needs a partly pressed trigger to adopt at all.
+// That is too strict in a real session: the player may be at rest, full
+// throttle, or the game's smoothed throttle may sit just outside 0.1. This
+// finder scores every gearbox over several updates, keeps the player's place
+// through a shift or the limiter, and adopts only after enough evidence.
+struct FinderCandidate {
+    std::uintptr_t address = 0;
+    int score = 0;
+    std::uint64_t seen = 0;
+};
+
+struct Finder {
+    static constexpr int needed = 20;
+    static constexpr int max_score = needed * 4;
+    static constexpr std::size_t max_candidates = 32;
+    static constexpr std::uint64_t stale_ticks = 120; // ~2 s at 60 Hz
+    static constexpr int bad_ticks = 120;             // sustained disagreement before a re-look
+
+    std::array<FinderCandidate, max_candidates> candidates{};
+    std::uintptr_t player = 0;
+    int player_bad = 0;
+
+    void reset() noexcept
+    {
+        candidates.fill(FinderCandidate{});
+        player = 0;
+        player_bad = 0;
+    }
+
+    // `throttle` is the update's xmm1, `rt` the pad's right trigger,
+    // `throttle_known` false while no pad reading has arrived, `cut` true
+    // while the game itself may hold the throttle shut. Returns whether this
+    // gearbox is the player's.
+    bool see(std::uintptr_t address, float throttle, float rt, bool throttle_known,
+             bool cut, std::uint64_t tick) noexcept
+    {
+        for (auto &candidate : candidates) {
+            if (candidate.address != 0 && tick - candidate.seen > stale_ticks) {
+                if (candidate.address == player) {
+                    player = 0;
+                    player_bad = 0;
+                }
+                candidate = FinderCandidate{};
+            }
+        }
+
+        if (!throttle_known)
+            return address == player;
+
+        int gain = 0;
+        if (rt > kPartThrottleLow && rt < kPartThrottleHigh) {
+            gain = std::fabs(throttle - rt) < kThrottleTolerance ? 3 : -1;
+        } else if (rt <= kPartThrottleLow) {
+            if (throttle < 0.05f)
+                gain = 1;
+            else if (throttle > 0.3f)
+                gain = -1;
+        } else {
+            gain = throttle > 0.9f ? 1 : -1;
+        }
+        // A shut throttle under a pressed trigger is the game's doing while it
+        // shifts or limits; do not count it against the player.
+        if (gain < 0 && cut && throttle < 0.05f)
+            gain = 0;
+
+        FinderCandidate *slot = nullptr;
+        for (auto &candidate : candidates) {
+            if (candidate.address == address) {
+                slot = &candidate;
+                break;
+            }
+        }
+        if (slot == nullptr) {
+            for (auto &candidate : candidates) {
+                if (candidate.address == 0) {
+                    candidate = FinderCandidate{address, 0, tick};
+                    slot = &candidate;
+                    break;
+                }
+            }
+        }
+        if (slot == nullptr) {
+            FinderCandidate *worst = nullptr;
+            for (auto &candidate : candidates) {
+                if (candidate.address != player &&
+                    (worst == nullptr || candidate.score < worst->score))
+                    worst = &candidate;
+            }
+            if (worst == nullptr)
+                return address == player;
+            *worst = FinderCandidate{address, 0, tick};
+            slot = worst;
+        }
+
+        slot->seen = tick;
+        if (player == address) {
+            if (gain < 0)
+                ++player_bad;
+            else if (gain > 0)
+                player_bad = 0;
+            if (player_bad >= bad_ticks) {
+                player = 0;
+                player_bad = 0;
+                slot->score = 0;
+            }
+        }
+
+        const int cost = (player == address) ? 4 : needed;
+        if (gain > 0)
+            slot->score = std::min(slot->score + gain, max_score);
+        else if (gain < 0)
+            slot->score = std::max(slot->score - cost, 0);
+
+        // Once the player's gearbox is found, keep it until it is not seen for
+        // the stale window or the player leaves the vehicle. A throttle
+        // disagreement can be the game smoothing the trigger or holding it shut
+        // during a shift; dropping the player there lets the stock automatic
+        // take over for a moment and upshift under the driver.
+        if (player == 0 && slot->score >= needed) {
+            int best = 0;
+            for (const auto &candidate : candidates)
+                best = std::max(best, candidate.score);
+            if (slot->score >= best) {
+                player = address;
+                player_bad = 0;
+            }
+        }
+        return player == address;
+    }
+};
 
 } // namespace vm

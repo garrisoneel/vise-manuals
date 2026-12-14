@@ -15,6 +15,8 @@ namespace vm {
 struct GearboxLayout {
     static constexpr std::uintptr_t handling = 0x08;  // ptr: handling data
     static constexpr std::uintptr_t ratios = 0x28;    // ptr: f32 per gear index
+    static constexpr std::uintptr_t engine_speed = 0x84; // f32, rad/s from the last update
+    static constexpr std::uintptr_t throttle = 0xc0;  // f32, the gearbox's own smoothed throttle
     static constexpr std::uintptr_t engaged = 0xc4;   // i32
     static constexpr std::uintptr_t wanted = 0xcc;    // i32
     static constexpr std::uintptr_t count = 0xd4;     // i32

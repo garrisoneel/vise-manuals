@@ -6,6 +6,7 @@
 #include "../src/json_lite.hpp"
 #include "../src/manual_logic.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -102,26 +103,40 @@ void test_plausible()
         CHECK(!vm::plausible(s));
     }
 
-    TEST("plausible: a ratio of zero is not a car");
+    TEST("plausible: a zero ratio is tolerated; the over-rev guard ignores it");
     {
         vm::Snapshot s = car(7, 0, 0, 6, 0, 0);
         s.ratios[0] = 0.0f;
         s.ratio_engaged = 0.0f;
-        CHECK(!vm::plausible(s));
+        CHECK(vm::plausible(s));
     }
 
-    TEST("plausible: an absurd ratio");
+    TEST("plausible: an absurd ratio is tolerated; the over-rev guard ignores it");
     {
         vm::Snapshot s = car();
         s.ratios[1] = 300.0f;
         s.ratio_engaged = 300.0f;
-        CHECK(!vm::plausible(s));
+        CHECK(vm::plausible(s));
     }
 
-    TEST("plausible: no handling pointer");
+    TEST("plausible: a missing handling pointer does not stop the clamp");
     {
         vm::Snapshot s = car();
         s.handling_ok = false;
+        CHECK(vm::plausible(s));
+    }
+
+    TEST("plausible: a wanted sentinel between gears is tolerated");
+    {
+        vm::Snapshot s = car();
+        s.wanted = -1;
+        CHECK(vm::plausible(s));
+    }
+
+    TEST("plausible: a first-gear index outside the box");
+    {
+        vm::Snapshot s = car();
+        s.first = 99;
         CHECK(!vm::plausible(s));
     }
 
@@ -153,6 +168,24 @@ void test_clamp_and_lowest()
     {
         vm::Snapshot s = car(6, -1, 2, 5, 2, 2);
         CHECK(vm::lowest_forward(s) == 2);
+    }
+
+    TEST("manual start: a car in reverse starts in first");
+    {
+        vm::Snapshot s = car(7, 0, 0, 6, 0, 0);
+        CHECK(vm::manual_start_gear(s) == 1);
+    }
+
+    TEST("manual start: a car in a forward gear keeps it");
+    {
+        vm::Snapshot s = car(7, 0, 0, 6, 4, 4);
+        CHECK(vm::manual_start_gear(s) == 4);
+    }
+
+    TEST("manual start: a mission cap still wins");
+    {
+        vm::Snapshot s = car(7, 0, 2, 3, 0, 0);
+        CHECK(vm::manual_start_gear(s) == 2);
     }
 }
 
@@ -216,6 +249,15 @@ void test_selector()
         sel.set_mode(vm::Mode::Manual, s);
         CHECK(sel.selected() == 3);
         CHECK(sel.applied(s) == 3);
+    }
+
+    TEST("selector: entering manual in reverse starts in first");
+    {
+        vm::Selector sel;
+        vm::Snapshot s = car(7, 0, 0, 6, 0, 0);
+        sel.set_mode(vm::Mode::Manual, s);
+        CHECK(sel.selected() == 1);
+        CHECK(sel.applied(s) == 1);
     }
 
     TEST("selector: up and down through the box");
@@ -308,11 +350,23 @@ void test_selector()
         CHECK(result.outcome == vm::ShiftOutcome::RefusedNoReverse);
     }
 
-    TEST("selector: out of reverse goes to the lowest forward gear");
+    TEST("selector: entering manual in reverse starts in first");
     {
         vm::Selector sel;
         vm::Snapshot s = car(7, 0, 0, 6, 0, 0);
         sel.set_mode(vm::Mode::Manual, s);
+        CHECK(sel.selected() == 1);
+        auto result = sel.down(s, 0.0f, true, 115.0f);
+        CHECK(result.changed);
+        CHECK(result.gear == 0);
+    }
+
+    TEST("selector: out of reverse goes to the lowest forward gear");
+    {
+        vm::Selector sel;
+        vm::Snapshot s = car(7, 0, 0, 6, 1, 1);
+        sel.set_mode(vm::Mode::Manual, s);
+        CHECK(sel.down(s, 0.0f, true, 115.0f).gear == 0);
         auto result = sel.up(s);
         CHECK(result.changed);
         CHECK(result.gear == 1);
@@ -321,23 +375,24 @@ void test_selector()
     TEST("selector: down in reverse does nothing");
     {
         vm::Selector sel;
-        vm::Snapshot s = car(7, 0, 0, 6, 0, 0);
+        vm::Snapshot s = car(7, 0, 0, 6, 1, 1);
         sel.set_mode(vm::Mode::Manual, s);
+        CHECK(sel.down(s, 0.0f, true, 115.0f).gear == 0);
         auto result = sel.down(s, 0.0f, true, 115.0f);
         CHECK(!result.changed);
         CHECK(result.outcome == vm::ShiftOutcome::None);
     }
 
-    TEST("selector: a refused over-rev keeps the gear");
+    TEST("selector: downshifts are left to the game's own limiter");
     {
         vm::Selector sel;
         vm::Snapshot s = car(7, 0, 0, 6, 2, 2);
         s.engine_speed = 620.0f; // near the limiter in 2nd
         sel.set_mode(vm::Mode::Manual, s);
         auto result = sel.down(s, 10.0f, true, 115.0f);
-        CHECK(!result.changed);
-        CHECK(result.gear == 2);
-        CHECK(result.outcome == vm::ShiftOutcome::RefusedOverRev);
+        CHECK(result.changed);
+        CHECK(result.gear == 1);
+        CHECK(result.outcome == vm::ShiftOutcome::Ok);
     }
 
     TEST("selector: back to automatic forgets the gear");
@@ -359,6 +414,38 @@ void test_selector()
         vm::Snapshot s = car(7, 0, 0, 6, 4, 4);
         sel.adopt_if_needed(s);
         CHECK(sel.selected() == 4);
+    }
+
+    TEST("selector: changing cars resets to the lowest forward gear");
+    {
+        vm::Selector sel;
+        vm::Snapshot old_car = car(7, 0, 0, 6, 5, 5);
+        sel.set_mode(vm::Mode::Manual, old_car);
+        CHECK(sel.selected() == 5);
+        vm::Snapshot new_car = car(7, 0, 0, 6, 3, 3);
+        sel.clear_selection();
+        sel.reset_to_first(new_car);
+        CHECK(sel.selected() == 1);
+        CHECK(sel.applied(new_car) == 1);
+    }
+
+    TEST("selector: changing cars respects a mission cap");
+    {
+        vm::Selector sel;
+        vm::Snapshot capped = car(7, 0, 2, 4, 3, 3);
+        sel.set_mode(vm::Mode::Manual, capped);
+        CHECK(sel.selected() == 3);
+        sel.reset_to_first(capped);
+        CHECK(sel.selected() == 2);
+    }
+
+    TEST("selector: changing cars only resets in manual");
+    {
+        vm::Selector sel;
+        vm::Snapshot s = car(7, 0, 0, 6, 3, 3);
+        sel.reset_to_first(s);
+        CHECK(!sel.has_selection());
+        CHECK(sel.applied(s) == vm::kNoGear);
     }
 }
 
@@ -445,6 +532,116 @@ void test_identity()
     }
 }
 
+void test_finder()
+{
+    TEST("finder: a partly pressed trigger adopts the player, not an AI car");
+    {
+        vm::Finder finder;
+        bool player = false;
+        for (int i = 0; i < vm::Finder::needed; ++i) {
+            const std::uint64_t tick = static_cast<std::uint64_t>(i + 1);
+            const float rt = 0.4f;
+            player = finder.see(0x1000, rt - 0.03f, rt, true, false, tick);
+            CHECK(!finder.see(0x2000, 1.0f, rt, true, false, tick));
+        }
+        CHECK(player);
+        CHECK(finder.player == 0x1000);
+    }
+
+    TEST("finder: a throttle disagreement does not drop a found player");
+    {
+        vm::Finder finder;
+        std::uint64_t tick = 0;
+        for (int i = 0; i < vm::Finder::needed; ++i) {
+            ++tick;
+            (void)finder.see(0x1000, 0.4f, 0.4f, true, false, tick);
+        }
+        CHECK(finder.player == 0x1000);
+        for (int i = 0; i < 50; ++i) {
+            ++tick;
+            (void)finder.see(0x1000, 1.0f, 0.4f, true, false, tick);
+        }
+        CHECK(finder.player == 0x1000);
+    }
+
+    TEST("finder: a sustained disagreement forgets the car");
+    {
+        vm::Finder finder;
+        std::uint64_t tick = 0;
+        for (int i = 0; i < vm::Finder::needed; ++i) {
+            ++tick;
+            (void)finder.see(0x1000, 0.4f, 0.4f, true, false, tick);
+        }
+        CHECK(finder.player == 0x1000);
+        for (int i = 0; i < vm::Finder::bad_ticks; ++i) {
+            ++tick;
+            (void)finder.see(0x1000, 1.0f, 0.4f, true, false, tick);
+        }
+        CHECK(finder.player == 0);
+    }
+
+    TEST("finder: full throttle and released still find the player");
+    {
+        vm::Finder finder;
+        std::uint64_t tick = 0;
+        const auto one = [&](float rt, float mine, float other) {
+            ++tick;
+            const bool player = finder.see(0x1000, mine, rt, true, false, tick);
+            const bool parked = finder.see(0x2000, 0.0f, rt, true, false, tick);
+            const bool ai = finder.see(0x3000, other, rt, true, false, tick);
+            return std::array<bool, 3>{player, parked, ai};
+        };
+        for (int i = 0; i < 10; ++i)
+            (void)one(1.0f, 1.0f, 1.0f);
+        for (int i = 0; i < 30; ++i)
+            (void)one(0.0f, 0.0f, 1.0f);
+        const auto found = one(0.0f, 0.0f, 1.0f);
+        CHECK(found[0]);
+        CHECK(!found[1]);
+        CHECK(!found[2]);
+
+        // A red light: everyone at rest for a long time; still the player.
+        for (int i = 0; i < 200; ++i)
+            (void)one(0.0f, 0.0f, 0.0f);
+        const auto still = one(1.0f, 1.0f, 0.0f);
+        CHECK(still[0]);
+        CHECK(!still[1]);
+        CHECK(!still[2]);
+    }
+
+    TEST("finder: a shift or the limiter shutting the throttle keeps the player");
+    {
+        vm::Finder finder;
+        std::uint64_t tick = 0;
+        for (int i = 0; i < vm::Finder::needed; ++i) {
+            ++tick;
+            (void)finder.see(0x1000, 0.5f, 0.5f, true, false, tick);
+        }
+        CHECK(finder.player == 0x1000);
+        for (int i = 0; i < 50; ++i) {
+            ++tick;
+            CHECK(finder.see(0x1000, 0.0f, 1.0f, true, true, tick));
+            CHECK(!finder.see(0x2000, 1.0f, 1.0f, true, true, tick));
+        }
+        for (int i = 0; i < 50; ++i) {
+            ++tick;
+            CHECK(finder.see(0x1000, 1.0f, 1.0f, true, false, tick));
+            CHECK(!finder.see(0x2000, 1.0f, 1.0f, true, false, tick));
+        }
+    }
+
+    TEST("finder: no pad reading keeps the player but does not adopt");
+    {
+        vm::Finder finder;
+        CHECK(!finder.see(0x1000, 0.0f, 0.0f, false, false, 1));
+        for (int i = 0; i < vm::Finder::needed; ++i)
+            (void)finder.see(0x1000, 0.5f, 0.5f, true, false,
+                             static_cast<std::uint64_t>(i + 2));
+        CHECK(finder.player == 0x1000);
+        CHECK(finder.see(0x1000, 0.0f, 0.0f, false, false, 100));
+    }
+}
+
 struct FakeGearbox {
     alignas(8) std::uint8_t bytes[0x100] = {};
     float ratios[8] = {-3.2f, 3.6f, 2.4f, 1.75f, 1.35f, 1.10f, 0.92f, 0.0f};
@@ -463,6 +660,8 @@ struct FakeGearbox {
         set(vm::GearboxLayout::limiter, 6);
         set(vm::GearboxLayout::reverse, 0);
         set(vm::GearboxLayout::first, 1);
+        const float engine = 300.0f;
+        std::memcpy(bytes + vm::GearboxLayout::engine_speed, &engine, sizeof engine);
     }
 
     void set(std::uintptr_t offset, int value)
@@ -511,7 +710,7 @@ void test_gearbox_memory()
         std::uint8_t before[sizeof box.bytes];
         std::memcpy(before, box.bytes, sizeof before);
 
-        const vm::SavedRange saved = vm::hold_gear(box.bytes, 4);
+        const vm::SavedRange saved = vm::hold_gear(box.bytes, 4, 4);
         CHECK(box.get(vm::GearboxLayout::min_gear) == 4);
         CHECK(box.get(vm::GearboxLayout::max_gear) == 4);
         CHECK(saved.min_gear == 0);
@@ -524,7 +723,7 @@ void test_gearbox_memory()
     TEST("gearbox: what the game's own update would see is the held gear");
     {
         FakeGearbox box;
-        const vm::SavedRange saved = vm::hold_gear(box.bytes, 5);
+        const vm::SavedRange saved = vm::hold_gear(box.bytes, 5, 5);
 
         // A stand-in for the update's own clamp.
         const int wanted = 1;
@@ -610,6 +809,7 @@ int main()
     test_over_rev();
     test_selector();
     test_identity();
+    test_finder();
     test_gearbox_memory();
     test_json();
 

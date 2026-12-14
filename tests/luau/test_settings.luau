@@ -8,7 +8,8 @@ H.test("defaults are what the README says", function()
     H.eq(s.pad_shift, "b_x")
     H.eq(s.hud, true)
     H.eq(s.hud_corner, "br")
-    H.eq(s.reverse, "gear")
+    H.eq(s.input_debug, false)
+    H.eq(s.reverse, "stock")
     H.eq(s.over_rev, 115)
 end)
 
@@ -22,20 +23,22 @@ H.test("junk in storage falls back to defaults", function()
     local s = Settings.sanitize(nil)
     H.eq(s.pad_shift, "b_x")
     s = Settings.sanitize("nonsense")
-    H.eq(s.reverse, "gear")
+    H.eq(s.reverse, "stock")
     s = Settings.sanitize({ pad_shift = "spacebar", reverse = "sideways", hud_corner = "middle" })
     H.eq(s.pad_shift, "b_x")
-    H.eq(s.reverse, "gear")
+    H.eq(s.reverse, "stock")
     H.eq(s.hud_corner, "br")
 end)
 
 H.test("valid values survive", function()
     local s = Settings.sanitize({
+        version = Settings.VERSION,
         enabled = false,
         start_manual = true,
         pad_shift = "dpad",
         hud = false,
         hud_corner = "tl",
+        input_debug = true,
         reverse = "stock",
         over_rev = 130,
     })
@@ -44,8 +47,16 @@ H.test("valid values survive", function()
     H.eq(s.pad_shift, "dpad")
     H.eq(s.hud, false)
     H.eq(s.hud_corner, "tl")
+    H.eq(s.input_debug, true)
     H.eq(s.reverse, "stock")
     H.eq(s.over_rev, 130)
+end)
+
+H.test("old saved settings drop the debug overlay once", function()
+    local s = Settings.sanitize({ input_debug = true, reverse = "gear" })
+    H.eq(s.input_debug, false)
+    H.eq(s.reverse, "gear")
+    H.eq(s.version, Settings.VERSION)
 end)
 
 H.test("over_rev is clamped and rounded", function()
@@ -93,9 +104,10 @@ H.test("the native payload carries what the plugin acts on", function()
     local payload = Settings.to_native(s, true)
     H.eq(payload.enabled, true)
     H.eq(payload.manual, true)
-    H.eq(payload.reverse, "gear")
+    H.eq(payload.reverse, "stock")
     H.eq(payload.over_rev, 115)
     H.eq(payload.pad_shift, nil) -- the plugin never sees the interface settings
+    H.eq(payload.input_debug, nil)
 end)
 
 H.test("cycles wrap", function()

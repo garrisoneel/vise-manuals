@@ -51,13 +51,14 @@ struct SavedRange {
     int max_gear = 0;
 };
 
-// Only ever called after plausible(snapshot) and with a gear inside the range.
-inline SavedRange hold_gear(void *gearbox, int gear) noexcept
+// Only ever called after plausible(snapshot), with lowest <= highest and both
+// inside the game's own allowed range.
+inline SavedRange hold_gear(void *gearbox, int highest, int lowest) noexcept
 {
     SavedRange saved{load_i32(gearbox, GearboxLayout::min_gear),
                      load_i32(gearbox, GearboxLayout::max_gear)};
-    store_i32(gearbox, GearboxLayout::min_gear, gear);
-    store_i32(gearbox, GearboxLayout::max_gear, gear);
+    store_i32(gearbox, GearboxLayout::min_gear, lowest);
+    store_i32(gearbox, GearboxLayout::max_gear, highest);
     return saved;
 }
 

@@ -17,9 +17,10 @@ nowhere.
 {"throttle": 0.42}
 ```
 
-The pad's RT, 0..1, for identifying the player's gearbox (see SPEC). Sent only
-when `vise.input.pad_connected()`; without it the plugin stops trusting the
-match rather than guessing.
+The pad's RT, 0..1. The primary car link is now the exact vehicle → gearbox
+chain (see SPEC/current-state); the plugin still records driver throttle for
+telemetry (`RT`) and the scored finder fallback. Sent only when
+`vise.input.pad_connected()`.
 
 ### `vise:manuals.input` (on a shift request)
 
@@ -28,14 +29,14 @@ match rather than guessing.
 {"shift": "down"}
 ```
 
-The plugin decides whether the shift is allowed (top gear, over-rev, reverse
-speed, mission cap) using the gearbox it read this physics step, and reports the
-result in telemetry.
+The plugin decides whether the shift is allowed (top gear, reverse speed,
+mission cap) using the gearbox it read this physics step, and reports the result
+in telemetry. There is no mod-side over-rev block; the game's limiter decides.
 
 ### `vise:manuals.settings` (at load, and on every change)
 
 ```json
-{"enabled": true, "manual": false, "reverse": "gear", "over_rev": 115}
+{"enabled": true, "manual": false, "reverse": "stock", "over_rev": 115}
 {"dry_run": true}
 {"manual": true}
 ```
@@ -43,13 +44,16 @@ result in telemetry.
 | Key | Type | Meaning |
 | :--- | :--- | :--- |
 | `enabled` | bool | Master switch; off = pure pass-through |
-| `manual` | bool | Manual or automatic |
+| `manual` | bool | Manual or automatic (automatic bypasses the detour) |
 | `reverse` | `"gear"` / `"stock"` | Whether R is a selectable gear |
-| `over_rev` | number 100..200 | Refusal threshold, % of redline |
+| `over_rev` | number 100..200 | Legacy, ignored (the game's limiter decides) |
 | `dry_run` | bool | Identify and report, never write |
+| `ui_blocked` | bool | Pause/map/phone/VISE menu is open; HUD hides and B/X pass through |
+| `call_throttle` | number | `xmm1` throttle at the player's exact gearbox update (CT) |
 
 Keys not in a payload are left as they are, so the Luau side can send a single
-change.
+change. The script also sends `ui_open` in input events and telemetry includes
+`ui_blocked`; both the HUD and B/X passthrough use the same UI gate.
 
 ## native → Luau
 
@@ -63,6 +67,7 @@ change.
   "manual": true,
   "enabled": true,
   "dry_run": false,
+  "ui_blocked": false,
   "gear": 3,
   "engaged": 2,
   "wanted": 2,
@@ -87,6 +92,9 @@ change.
 | `gears` / `reverse` | Index count and reverse index from the gearbox |
 | `rpm` / `redline` | From the update's engine speed and top speed (rad/s → rpm) |
 | `speed` | The player's vehicle speed, m/s |
-| `refused` / `reason` | A refusal in the last 0.9 s: `top`, `over_rev`, `reverse_speed`, `no_reverse`, `limit` |
+| `refused` / `reason` | A refusal in the last 0.9 s: `top`, `reverse_speed`, `no_reverse`, `limit` |
+
+Additional diagnostic fields are included for the optional input-debug strip
+(`throttle`, `call_throttle`, `throttle_known`, `min`, `max`, `first`, `identified`).
 
 The HUD only reads this; it never calls a native (it runs on the render thread).
