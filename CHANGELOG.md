@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased (feature/car-menu-toggle)
+
+- The B+X pad bind for manual/automatic is gone. The switch is now one function,
+  `set_manual`, reached from the VISE menu, the M key, and a car-menu entry
+  (`scripts/lib/carmenu.luau`) that is ready for a `vise.gameui.vehicle_menu`
+  bridge. Design and debug plan: `docs/car-menu.md`.
+
 ## 0.1.2
 
 - The gearbox read is guarded: a build whose layout does not match, or a fault

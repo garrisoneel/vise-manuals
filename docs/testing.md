@@ -95,7 +95,7 @@ importance:
    downshift brings the revs up.
 4. **A refused downshift** (try 5th → 1st at speed) flashes the display red and
    leaves the gear alone.
-5. **Automatic is untouched.** B+X back to AUTO and the car drives exactly as
+5. **Automatic is untouched.** M (or the car menu) back to AUTO and the car drives exactly as
    before, including stock kickdown.
 6. **LT is only ever a brake.** Stop in 1st and hold LT: the car brakes and
    stays in 1st. It does not creep backwards.

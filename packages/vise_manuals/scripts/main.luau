@@ -9,6 +9,7 @@
 local Settings = require("@/settings")
 local Controls = require("@/controls")
 local Hud = require("@/hud")
+local Carmenu = require("@/carmenu")
 
 local SETTINGS_EVENT = "vise:manuals.settings"
 local INPUT_EVENT = "vise:manuals.input"
@@ -39,6 +40,14 @@ end
 
 local function send_settings()
     emit(SETTINGS_EVENT, Settings.to_native(settings, manual))
+end
+
+local function set_manual(value)
+    manual = value == true
+    send_settings()
+    if menu then
+        pcall(menu.page.set_toggle, menu.page, "manual", manual)
+    end
 end
 
 -- ---------------------------------------------------------------------------
@@ -72,10 +81,9 @@ local function bind_menu()
             send_settings()
         end)
 
-    page:add_toggle("manual", "Manual now", "Switch between manual and automatic (B+X, or M).",
+    page:add_toggle("manual", "Manual now", "Switch between manual and automatic (car menu, or M).",
         manual, function(on)
-            manual = on
-            send_settings()
+            set_manual(on)
         end)
 
     page:add_toggle("start_manual", "Start in manual", "Manual from the first car of a session.",
@@ -116,6 +124,12 @@ local function bind_menu()
 end
 
 menu = bind_menu()
+
+-- The car menu entry, when this VISE grows one (docs/car-menu.md). Without a
+-- bridge it logs once and the toggle stays on M and in the VISE menu.
+Carmenu.attach(function()
+    set_manual(not manual)
+end)
 
 if vise.events and type(vise.events.on) == "function" then
     pcall(vise.events.on, TELEMETRY_EVENT, function(payload)
@@ -200,17 +214,17 @@ vise.on_tick(function(dt)
     clock = clock + step
 
     local pad = read_pad()
-    local actions = controls:update(clock, read_input(pad))
+    local input = read_input(pad)
+    local actions = controls:update(clock, input)
+
+    -- M is the switch that works before any menu row exists.
+    if input.key_mode_just then
+        set_manual(not manual)
+    end
 
     for _, action in actions do
         if action.kind == "shift" then
             emit(INPUT_EVENT, { shift = action.dir > 0 and "up" or "down" })
-        elseif action.kind == "mode" then
-            manual = not manual
-            send_settings()
-            if menu then
-                pcall(menu.page.set_toggle, menu.page, "manual", manual)
-            end
         end
     end
 

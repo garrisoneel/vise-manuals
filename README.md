@@ -35,10 +35,9 @@ Only **your** car is touched. Traffic drives as normal.
 
 | Input | In a car |
 | :--- | :--- |
-| **B + X together** (pad) | Switch manual ⇄ automatic |
 | **B tap** (pad) / **PageUp** | Shift up |
 | **X tap** (pad) / **PageDown** | Shift down |
-| **M** | Switch manual ⇄ automatic |
+| **M**, the VISE menu, or the car menu | Switch manual ⇄ automatic |
 | **LT** | Brake, always. It never shifts and never reverses |
 | **RT** | Throttle. In reverse gear it drives backwards |
 
