@@ -29,23 +29,33 @@ telemetry (`RT`) and the scored-finder fallback.
 {"shift": "down"}
 ```
 
-The plugin decides whether the shift is allowed (top gear, reverse speed,
-mission cap) using the gearbox it read this physics step, and reports the result
-in telemetry. There is no mod-side over-rev block; the game's limiter decides.
-Shifts are ignored unless the player is in a vehicle and in manual mode.
+The plugin decides whether the shift is allowed (top gear, mission cap) using
+the gearbox it read this physics step, and reports the result in telemetry.
+Downshifting at the lowest forward gear does nothing; the mod never selects
+reverse. There is no mod-side over-rev block; the game's limiter decides. Shifts
+are ignored unless the player is in a vehicle, in manual mode, and not on the
+phone; a complete stop in manual rolls the selection to the lowest forward gear
+in the tick.
 
-### `vise:manuals.input` — UI state / forget car / mode
+### `vise:manuals.input` — UI state / phone / forget car / mode
 
 ```json
 {"ui_open": true, "manual": true}
+{"phone_active": true, "manual": true}
 {"forget_car": true}
 {"manual": false}
 ```
 
 - `ui_open` is sent on change when the script's `game_ui_open()` changes (phone
-  open or `MISC::_GET_PAUSE_STATE_FLAGS` true). While true, the script ignores
-  shift actions and resets raw B/X edges; the native side includes it in the
-  shared `ui_blocked` gate.
+  open/call active or `MISC::_GET_PAUSE_STATE_FLAGS` true). While true, the
+  script ignores shift actions and resets raw B/X edges; the native side
+  includes it in the shared `ui_blocked` gate.
+- `phone_active` is sent on change when `vise.gameui.phone.is_open()` or
+  `phone.call_state().is_on_call` changes. On true the native detour bypasses to
+  stock automatic and `ui_blocked` releases B/X/hides the HUD; on false the
+  native side disarms `manual_ready` before releasing the phone gate, clears the
+  manual selection, and waits for a fresh gearbox snapshot to adopt the car's
+  current gear before resuming manual.
 - `forget_car` clears the candidate/finder and selection so the current car can
   be re-identified (menu action **Re-identify car**).
 - `manual` can also be carried on input events as a mode request.
@@ -53,7 +63,7 @@ Shifts are ignored unless the player is in a vehicle and in manual mode.
 ### `vise:manuals.settings` — load, change, and 5 s heartbeat
 
 ```json
-{"enabled": true, "manual": false, "reverse": "stock", "over_rev": 115}
+{"enabled": true, "manual": false, "over_rev": 115}
 {"dry_run": true}
 {"manual": true}
 ```
@@ -61,14 +71,14 @@ Shifts are ignored unless the player is in a vehicle and in manual mode.
 | Key | Type | Meaning |
 | :--- | :--- | :--- |
 | `enabled` | bool | Master switch; off = pure pass-through |
-| `manual` | bool | Manual or automatic (automatic/disabled/faulted bypass the detour; repeated heartbeat values do not reset the selection) |
-| `reverse` | `"gear"` / `"stock"` | Whether R is a selectable gear |
+| `manual` | bool | Manual or automatic (automatic/disabled/faulted/phone bypass the detour; repeated heartbeat values do not reset the selection) |
 | `over_rev` | number 100..200 | Legacy, ignored (clamped by the plugin; the game's limiter decides) |
 | `dry_run` | bool | Identify and report, never write (menu-only one-shot, not saved) |
 
 Keys not in a payload are left as they are, so the Luau side can send a single
-change. The script sends `Settings.to_native(settings, manual)` at init, on
-changes, and every 5 seconds as a heartbeat.
+change. The old `reverse` key was removed and is ignored if present. The script
+sends `Settings.to_native(settings, manual)` at init, on changes, and every 5
+seconds as a heartbeat.
 
 ## native → Luau
 
@@ -114,21 +124,24 @@ Emitted at **10 Hz**, immediately after a refused shift, and immediately when
 | `valid` / `readable` | The last published snapshot passed the field checks / was readable |
 | `manual` | Native selector mode (true = manual, false = automatic) |
 | `enabled` / `dry_run` | Current switches |
-| `ui_blocked` | Pause/map/phone/VISE menu gate: hides the HUD and releases B/X |
-| `gear` | The driver's selected gear (−1 when automatic or none) |
+| `ui_blocked` | Pause/map/phone-or-call/VISE menu gate: hides the HUD and releases B/X |
+| `gear` | The driver's selected forward gear (−1 when automatic or none; never the reverse index) |
 | `engaged` / `wanted` | The box's own gears; `engaged != wanted` means a shift is under way |
-| `gears` / `reverse` / `min` / `max` / `first` | Gearbox index fields (from the snapshot) |
+| `gears` / `reverse` / `min` / `max` / `first` | Gearbox index fields (from the snapshot; `reverse` is the game's reverse index, not selectable by the mod) |
 | `rpm` / `redline` | From `engine_speed` (stack argument) and `top` (`xmm3`), rad/s → rpm |
 | `ratio` | Ratio of the engaged gear |
 | `speed` | The player's vehicle speed, m/s |
 | `throttle` | Driver/pad RT sent from Luau, 0..1 |
 | `call_throttle` | `xmm1` throttle passed into the player's gearbox update (`CT`), 0..1 |
 | `throttle_known` | Whether a pad RT reading arrived recently (`kThrottleStaleTicks`) |
-| `refused` / `reason` | A refusal in the last 0.9 s: `top`, `reverse_speed`, `no_reverse`, `limit` (the legacy `over_rev` name is unreachable) |
+| `refused` / `reason` | A refusal in the last 0.9 s: `top` or `limit` (the legacy `over_rev`, `reverse_speed` and `no_reverse` names are gone) |
 
-In automatic mode the detour bypasses all gearbox reads, so the snapshot-derived
-fields keep their previous values; `manual`, `in_vehicle`, `enabled`,
-`ui_blocked`, `throttle` and the mode fields still update.
+In automatic mode, while the phone is open / on a call, or when the mod is
+disabled/faulted off, the detour bypasses all gearbox reads, so the
+snapshot-derived fields keep their previous values; `manual`, `in_vehicle`,
+`enabled`, `ui_blocked`, `throttle` and the mode fields still update. During a
+phone call `manual` stays true conceptually; `ui_blocked` is true and the
+snapshot updates resume when the phone ends and manual re-arms.
 
 The HUD only reads telemetry; it never calls a native (it runs on the render
 thread).

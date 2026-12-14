@@ -17,26 +17,18 @@ Settings.DEFAULTS = {
     hud = true,
     hud_corner = "br",
     input_debug = false,
-    reverse = "stock",
     over_rev = 115,
 }
 
 local PAD_SHIFT = { b_x = true, dpad = true, none = true }
 local CORNERS = { br = true, bl = true, tr = true, tl = true }
-local REVERSE = { gear = true, stock = true }
 
 Settings.PAD_SHIFT_ORDER = { "b_x", "dpad", "none" }
-Settings.REVERSE_ORDER = { "stock", "gear" }
 
 local PAD_SHIFT_LABEL = {
     b_x = "B / X taps",
     dpad = "D-pad",
     none = "off",
-}
-
-local REVERSE_LABEL = {
-    gear = "a gear",
-    stock = "the game's",
 }
 
 function Settings.defaults()
@@ -49,10 +41,6 @@ end
 
 function Settings.pad_shift_label(value)
     return PAD_SHIFT_LABEL[value] or PAD_SHIFT_LABEL.b_x
-end
-
-function Settings.reverse_label(value)
-    return REVERSE_LABEL[value] or REVERSE_LABEL.gear
 end
 
 -- Anything missing or wrong falls back to its default rather than reaching the
@@ -81,9 +69,6 @@ function Settings.sanitize(raw)
     end
     if type(raw.hud_corner) == "string" and CORNERS[raw.hud_corner] then
         out.hud_corner = raw.hud_corner
-    end
-    if type(raw.reverse) == "string" and REVERSE[raw.reverse] then
-        out.reverse = raw.reverse
     end
     local over = raw.over_rev
     if type(over) == "number" and over == over then
@@ -116,7 +101,6 @@ function Settings.to_native(settings, manual)
     return {
         enabled = settings.enabled,
         manual = manual == true,
-        reverse = settings.reverse,
         over_rev = settings.over_rev,
     }
 end
@@ -132,10 +116,6 @@ end
 
 function Settings.next_pad_shift(current)
     return next_in(Settings.PAD_SHIFT_ORDER, current)
-end
-
-function Settings.next_reverse(current)
-    return next_in(Settings.REVERSE_ORDER, current)
 end
 
 return Settings

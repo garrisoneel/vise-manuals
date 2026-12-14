@@ -10,7 +10,8 @@
 // atomics and the gearbox. Natives, logging, string building and the event bus
 // all happen in the tick, which VISE runs on the script thread.
 //
-// No clutch. LT stays a brake, and reverse is a gear the driver selects.
+// No clutch. LT stays a brake; reverse stays the game's own path (stop in 1st
+// and hold LT to back up).
 
 #include <vise.hpp>
 
@@ -117,8 +118,13 @@ struct Shared {
     std::atomic<bool> enabled{true};
     std::atomic<bool> dry_run{false};
     std::atomic<bool> ui_open{false};
+    std::atomic<bool> phone_active{false};
     std::atomic<int> mode{static_cast<int>(vm::Mode::Auto)};
     std::atomic<int> selected{vm::kNoGear};
+    // True only while the manual selection is initialised, current and safe to
+    // clamp. Cleared immediately on phone transitions so the detour never holds
+    // a stale gear while manual is being re-inherited from the automatic box.
+    std::atomic<bool> manual_ready{false};
     std::atomic<std::uintptr_t> exact_gearbox{0};
     std::atomic<std::uintptr_t> player_vehicle{0};
     std::atomic<std::uintptr_t> snapshot_gearbox{0};
@@ -127,8 +133,7 @@ struct Shared {
     std::atomic<int> pending_mode{-1};
     std::atomic<int> pending_shift{0};
     std::atomic<bool> pending_forget{false};
-    std::atomic<bool> reverse_is_gear{false};
-    std::atomic<int> over_rev_percent{115};
+    std::atomic<int> over_rev_percent{115}; // legacy, ignored by Selector
     std::atomic<std::uint64_t> last_throttle_tick{0};
 
     // Diagnostics.
@@ -151,6 +156,7 @@ struct Shared {
     double since_log = 0.0;
     bool last_in_vehicle = false;
     bool last_ui_blocked = false;
+    bool last_phone_active = false;
     bool raw_b = false;
     bool raw_x = false;
     std::uint64_t last_vehicle_lo = 0;
@@ -160,6 +166,7 @@ struct Shared {
     bool force_first_gear = false;
     bool manual_init_pending = false;
     std::uint32_t manual_init_seq = 0;
+    vm::StopTracker stop_tracker{};
     std::uint64_t last_exact_log = 0;
     vm::ShiftOutcome refusal = vm::ShiftOutcome::None;
     std::uint32_t last_faults = 0;
@@ -333,12 +340,15 @@ float on_gearbox_update(void *gearbox, float throttle, float idle, float top,
                           a9, a10, a11, a12, a13, a14);
     };
 
-    // Automatic, disabled or faulted off: touch nothing, read nothing, just
-    // run the game's own transmission. This also keeps every traffic car on
-    // the stock path at all times.
+    // Automatic, disabled, faulted off, or on the phone: touch nothing, read
+    // nothing, just run the game's own transmission. This also keeps every
+    // traffic car on the stock path at all times. While on the phone the game
+    // shifts automatically; when the call ends the tick re-inherits the car's
+    // current gear before manual clamping is armed again.
     if (shared.mode.load(std::memory_order_relaxed) != static_cast<int>(vm::Mode::Manual) ||
         !shared.enabled.load(std::memory_order_relaxed) ||
-        shared.faulted_off.load(std::memory_order_relaxed))
+        shared.faulted_off.load(std::memory_order_relaxed) ||
+        shared.phone_active.load(std::memory_order_relaxed))
         return call_original();
 
     vm::Snapshot snapshot;
@@ -389,7 +399,8 @@ float on_gearbox_update(void *gearbox, float throttle, float idle, float top,
 
     int held = vm::kNoGear;
     int lowest = vm::kNoGear;
-    if (mine && !shared.faulted_off.load(std::memory_order_relaxed) &&
+    if (mine && shared.manual_ready.load(std::memory_order_relaxed) &&
+        !shared.faulted_off.load(std::memory_order_relaxed) &&
         shared.enabled.load(std::memory_order_relaxed) &&
         !shared.dry_run.load(std::memory_order_relaxed) && vm::plausible(snapshot) &&
         shared.mode.load(std::memory_order_relaxed) == static_cast<int>(vm::Mode::Manual)) {
@@ -397,11 +408,9 @@ float on_gearbox_update(void *gearbox, float throttle, float idle, float top,
         if (selected >= 0) {
             held = vm::clamp_gear(selected, snapshot.min_gear, snapshot.max_gear);
             lowest = held;
-            // The stock reverse path needs the lowest allowed gear to stay at
-            // reverse while the car is in first (stop, hold LT, back up). With
-            // reverse = gear the driver selects R explicitly instead.
-            if (!shared.reverse_is_gear.load(std::memory_order_relaxed) &&
-                held == snapshot.first && snapshot.reverse >= 0 &&
+            // The game's stock reverse path needs the lowest allowed gear to
+            // stay at reverse while the car is in first (stop, hold LT, back up).
+            if (held == snapshot.first && snapshot.reverse >= 0 &&
                 snapshot.reverse < snapshot.first)
                 lowest = snapshot.reverse;
         }
@@ -477,10 +486,11 @@ bool query_vehicle(const vise::NativeHandle &ped, vise::NativeHandle &vehicle) n
 }
 
 // Exact player-vehicle -> gearbox mapping. `vehicle+0x9C` is the vehicle's ECS
-// handle; the powertrain component getter turns it into the component the
-// drivetrain update holds in r14, and `[component+0x2A8]` is the gearbox the
-// update is called with. If any link is missing or does not look like a
-// gearbox, exact mode is off and the scored finder remains the fallback.
+// handle; the `CVehicleECS_C10` handling-component getter (RVA 0x5056860)
+// returns the component, and the gearbox is embedded at `C10 + 0x10`. That is
+// the pointer the drivetrain update loads into rdi and passes as rcx to the
+// gearbox wrapper. If any link is missing or does not look like a gearbox,
+// exact mode is off and the scored finder remains the fallback.
 void update_exact_gearbox(const vise::NativeHandle &ped, bool in_vehicle) noexcept
 {
     Shared &shared = g_shared;
@@ -621,7 +631,6 @@ void apply_settings(std::string_view payload) noexcept
 {
     bool flag = false;
     double number = 0.0;
-    std::string_view text;
 
     if (vm::jsonlite::get_bool(payload, "enabled", flag))
         g_shared.enabled.store(flag);
@@ -629,8 +638,6 @@ void apply_settings(std::string_view payload) noexcept
         g_shared.dry_run.store(flag);
     if (vm::jsonlite::get_bool(payload, "manual", flag))
         g_shared.pending_mode.store(flag ? 1 : 0);
-    if (vm::jsonlite::get_string(payload, "reverse", text))
-        g_shared.reverse_is_gear.store(text != "stock");
     if (vm::jsonlite::get_number(payload, "over_rev", number)) {
         if (number < 100.0)
             number = 100.0;
@@ -670,6 +677,14 @@ void VISE_CALL on_input(void *, vise_str_view_t, vise_str_view_t payload) noexce
     bool flag = false;
     if (vm::jsonlite::get_bool(json, "ui_open", flag))
         g_shared.ui_open.store(flag);
+    if (vm::jsonlite::get_bool(json, "phone_active", flag)) {
+        // Disarm before releasing the phone gate on the way out, so a physics
+        // thread can never clamp the old manual gear between the two stores.
+        if (!flag)
+            g_shared.manual_ready.store(false, std::memory_order_release);
+        g_shared.phone_active.store(flag, std::memory_order_release);
+        g_shared.manual_ready.store(false, std::memory_order_release);
+    }
     if (vm::jsonlite::get_bool(json, "forget_car", flag))
         g_shared.pending_forget.store(flag);
     if (vm::jsonlite::get_bool(json, "manual", flag))
@@ -684,12 +699,6 @@ const char *refusal_name(vm::ShiftOutcome outcome) noexcept
     switch (outcome) {
     case vm::ShiftOutcome::RefusedTop:
         return "top";
-    case vm::ShiftOutcome::RefusedOverRev:
-        return "over_rev";
-    case vm::ShiftOutcome::RefusedReverseSpeed:
-        return "reverse_speed";
-    case vm::ShiftOutcome::RefusedNoReverse:
-        return "no_reverse";
     case vm::ShiftOutcome::RefusedLimit:
         return "limit";
     default:
@@ -784,6 +793,12 @@ void VISE_CALL on_tick(void *, double dt_seconds)
 
     emit_raw_shift_input();
     const bool paused = g_host.has_natives() && query_bool0(kGetPauseStateFlags);
+    const bool phone_active = shared.phone_active.load(std::memory_order_relaxed);
+    // One UI-blocking criterion shared by B/X passthrough and the HUD: pause,
+    // map, phone/call and the VISE overlay menu.
+    const bool ui_blocked =
+        paused || shared.ui_open.load(std::memory_order_relaxed) || phone_active ||
+        g_host.is_menu_open();
 
     // Where the player is, by the game's own word.
     vise::NativeHandle ped{};
@@ -806,6 +821,8 @@ void VISE_CALL on_tick(void *, double dt_seconds)
         shared.candidate.store(0);
         shared.force_first_gear = false;
         shared.manual_init_pending = false;
+        shared.stop_tracker.reset();
+        shared.manual_ready.store(false, std::memory_order_release);
     }
     shared.last_in_vehicle = in_vehicle;
 
@@ -823,6 +840,7 @@ void VISE_CALL on_tick(void *, double dt_seconds)
         shared.candidate_seen.store(0);
         shared.selector.clear_selection();
         shared.selected.store(vm::kNoGear);
+        shared.manual_ready.store(false, std::memory_order_release);
         bool expected = false;
         if (shared.finder_busy.compare_exchange_strong(expected, true,
                                                        std::memory_order_acquire)) {
@@ -850,6 +868,7 @@ void VISE_CALL on_tick(void *, double dt_seconds)
             shared.selector.set_mode(wanted, vm::Snapshot{});
             shared.force_first_gear = false;
             shared.manual_init_pending = want_manual;
+            shared.manual_ready.store(false, std::memory_order_release);
             if (want_manual)
                 shared.manual_init_seq = shared.snap_seq.load(std::memory_order_acquire);
             g_host.log(VISE_LOG_INFO, want_manual
@@ -868,6 +887,7 @@ void VISE_CALL on_tick(void *, double dt_seconds)
             shared.selector.clear_selection();
             shared.force_first_gear = true;
             shared.manual_init_pending = true;
+            shared.manual_ready.store(false, std::memory_order_release);
             shared.manual_init_seq = shared.snap_seq.load(std::memory_order_acquire);
         } else if (shared.selector.mode() != vm::Mode::Manual) {
             shared.force_first_gear = false;
@@ -875,13 +895,30 @@ void VISE_CALL on_tick(void *, double dt_seconds)
         }
     }
 
-    if (in_vehicle) {
+    // On the phone the transmission runs stock automatic (the detour bypasses
+    // while phone_active is true). When the call/phone ends, manual resumes in
+    // whatever gear the car is in now: wait for a fresh snapshot, then adopt its
+    // engaged gear instead of jumping back to the old selection.
+    if (shared.last_phone_active && !phone_active) {
+        if (shared.selector.mode() == vm::Mode::Manual && in_vehicle) {
+            shared.selector.clear_selection();
+            shared.manual_ready.store(false, std::memory_order_release);
+            shared.manual_init_pending = true;
+            shared.manual_init_seq = shared.snap_seq.load(std::memory_order_acquire);
+            // If a car change happened while on the phone, keep its force-first.
+            g_host.log(VISE_LOG_INFO,
+                       "vise-manuals: phone/call ended; resuming manual in the current gear");
+        }
+    }
+    shared.last_phone_active = phone_active;
+
+    if (in_vehicle && !phone_active) {
         if (shared.manual_init_pending) {
             const std::uintptr_t published =
                 shared.snapshot_gearbox.load(std::memory_order_relaxed);
             const bool fresh = valid && published != 0 &&
                                (exact_now == 0 || published == exact_now) &&
-                               snapshot_seq != shared.manual_init_seq;
+                               snapshot_seq > shared.manual_init_seq;
             if (fresh) {
                 if (shared.force_first_gear)
                     shared.selector.reset_to_first(snapshot);
@@ -895,24 +932,31 @@ void VISE_CALL on_tick(void *, double dt_seconds)
         }
     }
 
+    // Coming to a complete stop rolls the manual selection back to the lowest
+    // forward gear (normally 1st), so the game's stock LT-hold reverse works.
+    if (!in_vehicle || phone_active || shared.selector.mode() != vm::Mode::Manual ||
+        shared.manual_init_pending || !valid) {
+        shared.stop_tracker.reset();
+    } else if (shared.stop_tracker.update(speed)) {
+        if (shared.selector.selected() > vm::lowest_forward(snapshot))
+            shared.selector.reset_to_first(snapshot);
+    }
+
     const int shift = shared.pending_shift.exchange(0);
     vm::ShiftResult result;
     vm::ShiftOutcome outcome = vm::ShiftOutcome::None;
-    if (shift != 0 && valid && in_vehicle) {
-        const bool reverse = shared.reverse_is_gear.load();
-        const int percent = shared.over_rev_percent.load();
-        result = shift > 0 ? shared.selector.up(snapshot)
-                           : shared.selector.down(snapshot, speed, reverse,
-                                                  static_cast<float>(percent));
+    if (shift != 0 && valid && in_vehicle && !phone_active) {
+        result = shift > 0 ? shared.selector.up(snapshot) : shared.selector.down(snapshot);
         outcome = result.outcome;
     }
 
     shared.mode.store(static_cast<int>(shared.selector.mode()));
     shared.selected.store(shared.selector.selected());
-    // One UI-blocking criterion shared by B/X passthrough and the HUD: pause,
-    // map, phone (reported through ui_open) and the VISE overlay menu.
-    const bool ui_blocked =
-        paused || shared.ui_open.load(std::memory_order_relaxed) || g_host.is_menu_open();
+    shared.manual_ready.store(in_vehicle && !phone_active &&
+                                  shared.selector.mode() == vm::Mode::Manual &&
+                                  !shared.manual_init_pending &&
+                                  shared.selector.selected() >= 0,
+                              std::memory_order_release);
     update_input_suppress(in_vehicle &&
                           shared.mode.load(std::memory_order_relaxed) ==
                               static_cast<int>(vm::Mode::Manual) &&
@@ -1044,8 +1088,6 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1 *host, vise_plugin_info_v1 *info)
         g_shared.dry_run.store(value[0] == '1');
     if (const char *value = std::getenv("VISE_MANUALS_START_MANUAL"))
         g_start_manual = value[0] == '1';
-    if (const char *value = std::getenv("VISE_MANUALS_REVERSE"))
-        g_shared.reverse_is_gear.store(std::strcmp(value, "stock") != 0);
 
     g_shared.mode.store(static_cast<int>(g_start_manual ? vm::Mode::Manual : vm::Mode::Auto));
     g_shared.selector.set_mode(g_start_manual ? vm::Mode::Manual : vm::Mode::Auto,

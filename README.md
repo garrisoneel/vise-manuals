@@ -40,19 +40,28 @@ Only **your** car is touched. Traffic drives as normal.
 | **X tap** (pad) / **PageDown** | Shift down |
 | **D-pad up / down** (when `pad_shift = dpad`) | Shift up / down |
 | **M** | Switch manual ⇄ automatic |
-| **LT** | Brake, always. It never shifts and never reverses |
-| **RT** | Throttle. In reverse gear it drives backwards |
+| **LT** | Brake. At a complete stop in 1st, holding LT backs up (the game's reverse path) |
+| **RT** | Throttle. In reverse it drives backwards |
 
-- **Reverse is stock by default.** Stop in 1st and hold LT, as in the base game.
-  Optionally set `reverse = gear`: tap down from 1st while the car is (nearly)
-  stopped and you select **R**; then RT drives backwards, and LT is brake only.
-  Reverse-as-a-gear is the experimental path; stock is the proven one.
+- **Reverse is the game's own path.** There is no reverse setting or selectable
+  R gear: the car rolls back to 1st when it comes to a complete stop, then
+  holding LT puts it in reverse as in the base game.
+- **Complete stop → 1st.** In manual, braking from any forward gear to a full
+  stop automatically selects the lowest forward gear (normally 1st), so reverse
+  and launches work naturally. Shifting up while stationary is respected until
+  the car moves again.
 - A downshift is always accepted; the game's own rev limiter decides what
-  happens (there is no mod-side over-rev block).
+  happens (there is no mod-side over-rev block). Downshifting at the lowest
+  forward gear does nothing; R is never selected by the mod.
 - Mission/script gear limits win: a gear the game does not allow right now is not
   held.
 - Changing cars while in manual resets the selection to the new car's lowest
   forward gear (normally 1st).
+- **Phone/calls temporarily use automatic.** While the phone is open or a call is
+  active, the gearbox hook passes through to the stock automatic transmission and
+  B/X are released (so B can end calls, etc.). When the phone/call ends, manual
+  resumes in whatever gear the car is currently in (e.g. 1st at a stoplight, 6th
+  on the highway), not the old pre-call selection.
 - Electric cars and anything without gears are left alone.
 - On foot nothing changes; the mod only acts while you are sitting in a vehicle.
 - Automatic is a pure pass-through: the gearbox hook reads and writes nothing in
@@ -64,10 +73,11 @@ them through the raw-state export, so the B+X mode combo works. In the pause
 menu, phone, map and VISE menus they are released and menu presses do not
 shift. If you prefer the D-pad or keyboard, use the `pad_shift` setting below.
 
-The HUD is a compact GTA VI-inspired glass card that shows only the selected
-gear number, and only while driving manual in a car. It is hidden in automatic,
-on foot, and whenever the pause menu, map, phone or VISE menus are open (the
-same gate that releases B/X back to the game).
+The HUD is a compact GTA VI-inspired dark purple glass card with a pink/lilac
+accent that shows only the selected gear number, and only while driving manual
+in a car. It is hidden in automatic, on foot, and whenever the pause menu, map,
+phone/call or VISE menus are open (the same gate that releases B/X back to the
+game).
 
 ## Settings
 
@@ -83,11 +93,12 @@ is a stored setting):
 | `hud` | on | Gear-number card while driving manual (hidden in automatic, on foot and behind game/VISE menus) |
 | `hud_corner` | `br` | `br`, `bl`, `tr`, `tl` |
 | `input_debug` | off | Top-left diagnostic strip for testing (off by default; toggle in the menu) |
-| `reverse` | `stock` | `stock` = leave reverse to the game (stopping in 1st and holding LT reverses); `gear` = R is a selectable gear |
 
-Legacy: `over_rev` is still accepted in saved settings/native payloads for
-compatibility but ignored; the game's limiter decides. `dry_run` in the menu
-sends a one-shot `dry_run` setting for the session without saving it.
+Legacy/removed: `over_rev` is still accepted in saved settings/native payloads
+for compatibility but ignored; the game's limiter decides. The old `reverse`
+setting has been removed and is ignored; reverse is always the game's own
+brake-to-reverse path. `dry_run` in the menu sends a one-shot `dry_run` setting
+for the session without saving it.
 
 Environment variables, for a first look before any config exists:
 
@@ -96,10 +107,8 @@ Environment variables, for a first look before any config exists:
 | `VISE_MANUALS_LOG=1` | One line a second: the exact gearbox found, the held gear, the throttle |
 | `VISE_MANUALS_DRY_RUN=1` | Identify and log, never write to the gearbox (does not persist) |
 | `VISE_MANUALS_START_MANUAL=1` | Native-only initial mode; the Luau script sends its saved `start_manual` setting on load and can override it |
-| `VISE_MANUALS_REVERSE=gear` | Native-only initial reverse mode; the script sends its saved `reverse` setting on load and can override it |
 
-Use the in-game menu for `Start in manual` and `Reverse` when the Luau script is
-running.
+Use the in-game menu for `Start in manual` when the Luau script is running.
 
 ## Install
 
@@ -128,8 +137,8 @@ a version string. For the flat tree it rewrites `require("@/...")` to
 ## Build
 
 The `.asi` is Windows x64 (VISE hooks are Windows-only). The logic tests build
-anywhere. **Release 1.0.0** was verified with **379 host checks** (`0 failed`)
-and the offline SDK host.
+anywhere. The current build passes **382 host checks** (`0 failed`) and loads in
+the offline SDK host.
 
 ```powershell
 # Windows x64: configures VS (x64), builds the plugin and logic tests, prints the .asi hash
@@ -150,20 +159,22 @@ cmake --build native/build-linux && ctest --test-dir native/build-linux --output
 
 ## Status
 
-- **Version 1.0.0.** In game, the exact player vehicle → gearbox link works and
+- **Version 1.1.0.** In game, the exact player vehicle → gearbox link works and
   manual gear holding works through the game's own gearbox update. Automatic,
-  disabled and faulted states are a pure pass-through, so player and traffic
-  transmissions stay stock. See [`docs/current-state.md`](docs/current-state.md)
-  for the verified address chain, the exact hook ABI, HUD/UI gating and what is
-  still open.
+  disabled, faulted and phone/call states are a pure pass-through, so player and
+  traffic transmissions stay stock. See
+  [`docs/current-state.md`](docs/current-state.md) for the verified address
+  chain, the exact hook ABI, HUD/UI gating, phone/call handling and what is still
+  open.
 - The gearbox mechanism and gear-selection logic are covered by host tests
   (`native/tests/`). In-game fields, the hook target and the gearbox pointer
   chain are guarded and validated before any write; if the build, hook bytes or
   gearbox fields do not look right, the plugin logs why and does nothing.
-- Reverse is stock by default (stop in 1st, hold LT). Reverse-by-gear
-  (`reverse = gear`, select R and drive with RT) remains experimental.
+- Manual rolls back to 1st at a complete stop and uses the game's stock
+  brake-to-reverse path; phone/call use temporarily passes through to stock
+  automatic then resumes manual in the current gear.
 - The Luau pure suites live in `tests/luau/` and require the standalone `luau`
-  CLI; the 1.0.0 build machine did not have it, so native host checks were run
+  CLI; the build machine did not have it, so native host checks were run
   instead.
 
 See `SPEC.md` for the mechanism, `docs/current-state.md` for the verified

@@ -9,8 +9,8 @@ H.test("defaults are what the README says", function()
     H.eq(s.hud, true)
     H.eq(s.hud_corner, "br")
     H.eq(s.input_debug, false)
-    H.eq(s.reverse, "stock")
     H.eq(s.over_rev, 115)
+    H.eq(s.reverse, nil)
 end)
 
 H.test("defaults are a copy, not the table", function()
@@ -23,10 +23,9 @@ H.test("junk in storage falls back to defaults", function()
     local s = Settings.sanitize(nil)
     H.eq(s.pad_shift, "b_x")
     s = Settings.sanitize("nonsense")
-    H.eq(s.reverse, "stock")
-    s = Settings.sanitize({ pad_shift = "spacebar", reverse = "sideways", hud_corner = "middle" })
+    H.eq(s.enabled, true)
+    s = Settings.sanitize({ pad_shift = "spacebar", hud_corner = "middle" })
     H.eq(s.pad_shift, "b_x")
-    H.eq(s.reverse, "stock")
     H.eq(s.hud_corner, "br")
 end)
 
@@ -39,7 +38,6 @@ H.test("valid values survive", function()
         hud = false,
         hud_corner = "tl",
         input_debug = true,
-        reverse = "stock",
         over_rev = 130,
     })
     H.eq(s.enabled, false)
@@ -48,14 +46,13 @@ H.test("valid values survive", function()
     H.eq(s.hud, false)
     H.eq(s.hud_corner, "tl")
     H.eq(s.input_debug, true)
-    H.eq(s.reverse, "stock")
     H.eq(s.over_rev, 130)
 end)
 
 H.test("old saved settings drop the debug overlay once", function()
     local s = Settings.sanitize({ input_debug = true, reverse = "gear" })
     H.eq(s.input_debug, false)
-    H.eq(s.reverse, "gear")
+    H.eq(s.reverse, nil) -- the removed reverse setting is ignored
     H.eq(s.version, Settings.VERSION)
 end)
 
@@ -68,7 +65,7 @@ H.test("over_rev is clamped and rounded", function()
 end)
 
 H.test("load and save go through storage", function()
-    local stored = { settings = { reverse = "stock" } }
+    local stored = { settings = { pad_shift = "dpad" } }
     local storage = {
         get = function(key)
             return stored[key]
@@ -78,11 +75,11 @@ H.test("load and save go through storage", function()
             return true
         end,
     }
-    H.eq(Settings.load(storage).reverse, "stock")
+    H.eq(Settings.load(storage).pad_shift, "dpad")
     local s = Settings.defaults()
-    s.reverse = "gear"
+    s.pad_shift = "none"
     H.ok(Settings.save(storage, s))
-    H.eq(stored.settings.reverse, "gear")
+    H.eq(stored.settings.pad_shift, "none")
 end)
 
 H.test("storage that throws is not fatal", function()
@@ -104,8 +101,8 @@ H.test("the native payload carries what the plugin acts on", function()
     local payload = Settings.to_native(s, true)
     H.eq(payload.enabled, true)
     H.eq(payload.manual, true)
-    H.eq(payload.reverse, "stock")
     H.eq(payload.over_rev, 115)
+    H.eq(payload.reverse, nil) -- reverse is gone; the game owns brake-to-reverse
     H.eq(payload.pad_shift, nil) -- the plugin never sees the interface settings
     H.eq(payload.input_debug, nil)
 end)
@@ -115,16 +112,11 @@ H.test("cycles wrap", function()
     H.eq(Settings.next_pad_shift("dpad"), "none")
     H.eq(Settings.next_pad_shift("none"), "b_x")
     H.eq(Settings.next_pad_shift("garbage"), "b_x")
-    H.eq(Settings.next_reverse("gear"), "stock")
-    H.eq(Settings.next_reverse("stock"), "gear")
 end)
 
 H.test("labels exist for every value", function()
     for _, value in Settings.PAD_SHIFT_ORDER do
         H.ok(#Settings.pad_shift_label(value) > 0)
-    end
-    for _, value in Settings.REVERSE_ORDER do
-        H.ok(#Settings.reverse_label(value) > 0)
     end
 end)
 

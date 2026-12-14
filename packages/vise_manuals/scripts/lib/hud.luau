@@ -2,8 +2,8 @@
 -- The gear display. Layout and formatting are pure functions (testable); draw
 -- only paints, and never calls natives (it runs on the render thread).
 --
--- GTA VI-inspired look: a compact dark glass card with a thin warm accent and
--- one large gear number. Hidden in automatic and outside a car.
+-- GTA VI-inspired look: a compact deep-purple glass card with a thin pink/lilac
+-- accent and one large gear number. Hidden in automatic and outside a car.
 
 local Hud = {}
 
@@ -169,30 +169,30 @@ function Hud.draw(ui, telemetry, settings, viewport_w, viewport_h)
     local refused = telemetry.refused == true
     local text = Hud.gear_text(telemetry)
 
-    -- Soft drop shadow, dark glass card, crisp thin border.
-    ui.draw_rect(x - 2, y + 5, PANEL_W + 4, PANEL_H + 4, 0.0, 0.0, 0.0, 0.22, RADIUS + 2)
-    ui.draw_rect(x, y, PANEL_W, PANEL_H, 0.045, 0.050, 0.062, 0.80, RADIUS)
+    -- Soft deep-purple shadow, dark purple glass card, pink-tinted border.
+    ui.draw_rect(x - 2, y + 5, PANEL_W + 4, PANEL_H + 4, 0.025, 0.015, 0.050, 0.28, RADIUS + 2)
+    ui.draw_rect(x, y, PANEL_W, PANEL_H, 0.105, 0.075, 0.160, 0.84, RADIUS)
     if refused then
         ui.draw_rect_outline(x, y, PANEL_W, PANEL_H, 1.0, 0.28, 0.24, 0.90, RADIUS, 1.5)
     else
-        ui.draw_rect_outline(x, y, PANEL_W, PANEL_H, 1.0, 1.0, 1.0, 0.14, RADIUS, 1.2)
+        ui.draw_rect_outline(x, y, PANEL_W, PANEL_H, 0.96, 0.70, 0.92, 0.22, RADIUS, 1.2)
     end
 
-    -- A small warm accent at the top, like the modern VI UI.
+    -- A small pink/lilac accent at the top, matching the VI palette.
     local ax = x + (PANEL_W - ACCENT_W) / 2
     local ay = y + 13
     if refused then
         ui.draw_rect(ax, ay, ACCENT_W, ACCENT_H, 1.0, 0.24, 0.20, 0.95, 2)
     else
-        ui.draw_rect(ax, ay, ACCENT_W, ACCENT_H, 0.98, 0.38, 0.48, 0.95, 2)
+        ui.draw_rect(ax, ay, ACCENT_W, ACCENT_H, 0.96, 0.58, 0.86, 0.98, 2)
     end
 
-    -- The gear number, large and centred.
+    -- The gear number, large and centred, in a soft pink-white.
     local font = gear_font(ui)
     local tw, th = measure(ui, text, font)
     local tx = x + (PANEL_W - tw) / 2
     local ty = y + 8 + (PANEL_H - 8 - th) / 2
-    local r, g, b = 0.97, 0.98, 1.0
+    local r, g, b = 1.0, 0.95, 0.99
     if refused then
         r, g, b = 1.0, 0.32, 0.27
     end

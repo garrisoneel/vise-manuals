@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.1.0
+
+- **Removed reverse-as-a-gear entirely.** The `reverse` setting, menu action,
+  environment variable, protocol key and selector path are gone. Reverse is only
+  the game's own path: the mod never selects R, and while held in 1st the lowest
+  allowed gear stays at the reverse index so holding LT backs up normally.
+- **Complete-stop roll to 1st.** In manual, a car that has been moving
+  (`> 0.25 m/s`) and comes to a complete stop (`<= 0.05 m/s`) rolls the selection
+  back to its lowest forward gear (normally 1st) once per stop, so the stock LT
+  brake-to-reverse works from any gear. Shifting up while stationary is not
+  fought until the car moves again.
+- **Phone/calls temporarily revert to automatic.** While the phone is open or a
+  call is active (`phone.is_open()` or `call_state().is_on_call`), the script
+  reports `phone_active`; the detour passes through to the stock automatic
+  transmission, B/X are released and the HUD hides. When the phone/call ends,
+  `manual_ready` is disarmed before the gate drops, the old selection is
+  cleared, and manual resumes in the gear the car is currently in from a fresh
+  snapshot (1st at a light, 6th on the highway) instead of the pre-call gear.
+- **HUD palette update.** The gear card now uses deep-purple glass with a
+  pink/lilac accent, border and soft pink-white gear number taken from the GTA
+  VI purple/pink palette.
+- `manual_ready` gating: the detour only clamps when the tick has a current,
+  initialised manual selection, preventing stale-gear holds during phone,
+  mode-switch and car-change transitions.
+
 ## 1.0.0
 
 - **Exact player vehicle → gearbox link (working in game).** The plugin now

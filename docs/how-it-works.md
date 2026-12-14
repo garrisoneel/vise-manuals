@@ -31,8 +31,9 @@ packages/vise_manuals/
   every register and stack slot. Declaring fewer arguments drops the shift
   timer/clutch inputs; declaring an extra `xmm0` float shifts the stack by one
   and corrupts `a7`, which leaves automatic cars stuck at the limiter.
-- In automatic mode (or disabled/faulted off) the detour calls the original and
-  returns immediately; it does not read or write any gearbox state.
+- In automatic mode, when disabled/faulted off, or while the phone is open / a
+  call is active (`phone_active`), the detour calls the original and returns
+  immediately; it does not read or write any gearbox state.
 - **Exact vehicle link:** on the script thread, `GET_VEHICLE_PED_IS_USING` gives
   the player's vehicle `scrGuid`; GUID resolver `0x004372D0` gives `CVehicle*`;
   `[CVehicle + 0x9C]` is its ECS handle; the `CVehicleECS_C10` getter RVA
@@ -45,9 +46,12 @@ packages/vise_manuals/
 **Thread rules.** The detour runs on whichever game thread calls the gearbox
 update, outside VISE's fault guard. It therefore:
 
-- reads the gearbox only in manual mode, and writes only `+0xdc`/`+0xd8` around
-  the original call (restoring them afterwards); automatic/disabled/faulted
-  states return the original call immediately without touching gearbox state;
+- reads the gearbox only in manual mode (not on the phone), and writes only
+  `+0xdc`/`+0xd8` around the original call (restoring them afterwards);
+  automatic/disabled/faulted/phone states return the original call immediately
+  without touching gearbox state;
+- clamps only while `manual_ready` is armed by the tick (initialised current
+  selection and no pending fresh-snapshot transition);
 - uses only `g_original`, the plugin's atomics and the guarded gearbox read;
 - never calls a native, never logs, never builds a string;
 - publishes its snapshot through a seqlock (single writer) that the tick reads.
@@ -67,9 +71,9 @@ duration of the update, which the detour gives for free.
 **What is deliberately absent.** No clutch, no drive-state write, no torque
 trickery: the reference's clutch wrote the gearbox's drive state after the update
 to cut torque to the wheels, and that is the single riskiest write in the whole
-design. LT stays a brake, reverse is stock by default (`reverse = gear` is the
-opt-in experiment), and nothing but the two clamp fields is ever written to the
-gearbox.
+design. LT stays a brake; reverse is only the game's own path (no reverse
+setting or selectable R gear), triggered after a complete stop rolls manual back
+to 1st. Nothing but the two clamp fields is ever written to the gearbox.
 
 ## The Luau half
 
@@ -82,18 +86,29 @@ gearbox.
   car's gearbox before applying manual. Changing cars in manual clears the old
   selection and starts the new car from its lowest forward gear once its own
   snapshot arrives.
+- The script checks `vise.gameui.phone.is_open()` and
+  `call_state().is_on_call` each tick, reporting `phone_active` to the native
+  half. While true the detour passes through to stock automatic, B/X are
+  released and the HUD hides; when it clears, the native side waits for a fresh
+  snapshot and resumes manual in the car's current gear. The native side
+  disarms `manual_ready` before dropping the phone gate to avoid clamping a
+  stale gear in the gap.
+- Complete-stop roll-to-1st: the native tick watches `GET_ENTITY_SPEED` with a
+  `StopTracker` hysteresis (moving > 0.25 m/s, stopped <= 0.05 m/s); one tick
+  after a moving car reaches a complete stop, manual selects the lowest forward
+  gear so the game's LT reverse works.
 - The menu page is optional: if VISE's `menu_bridge` shared library is missing,
   the script still works.
 - The HUD runs in `vise.ui.on_hud`, so it never calls a native. It is a compact
-  GTA VI-inspired dark glass card showing only the selected gear number. It is
-  hidden in automatic, on foot, and whenever the shared UI gate is active
-  (`ui_blocked`: pause/map/phone/VISE menu); the script also hides it on its own
-  `ui_open` tick state. A separate input-debug strip is off by default and can
-  be enabled in the menu.
+  GTA VI-inspired deep-purple glass card with a pink/lilac accent showing only
+  the selected gear number. It is hidden in automatic, on foot, and whenever the
+  shared UI gate is active (`ui_blocked`: pause/map/phone-or-call/VISE menu);
+  the script also hides it on its own `ui_open` tick state. A separate
+  input-debug strip is off by default and can be enabled in the menu.
 - B and X are hidden from the game through VISE's `xinput1_4` proxy exports
   while manual driving; the mod reads raw B/X through
-  `vise_xinput_get_raw_state`. They are released in pause/phone/map/VISE menus
-  and those menu presses are not turned into shifts.
+  `vise_xinput_get_raw_state`. They are released in pause/phone/call/map/VISE
+  menus and those menu presses are not turned into shifts.
 
 ## Two release shapes
 

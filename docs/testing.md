@@ -18,7 +18,7 @@ cd tests/luau && luau run_all.luau
 .\tools\build-windows.ps1 -ViseSdk "$HOME\gta\vise-0.5.2-release\sdk\include"
 # -> packages\vise_manuals\plugins\vise-manuals.asi
 
-# run the native logic tests (expect: 379 checks, 0 failed on 1.0.0)
+# run the native logic tests (current build: 382 checks, 0 failed)
 .\native\build\Release\manuals_logic_tests.exe
 ```
 
@@ -78,9 +78,9 @@ VISE_MANUALS_LOG=1
 
 `VISE_MANUALS_DRY_RUN=1` is read by the native plugin before the script loads
 and suppresses all gearbox writes. `VISE_MANUALS_LOG=1` enables the once-a-second
-summary line. `VISE_MANUALS_START_MANUAL=1` and `VISE_MANUALS_REVERSE=gear` are
-native-only defaults; the Luau script sends its saved settings on load and can
-override them, so use the in-game menu for `Start in manual` / `Reverse`.
+summary line. `VISE_MANUALS_START_MANUAL=1` is a native-only default; the Luau
+script sends its saved settings on load and can override it, so use the in-game
+menu for `Start in manual`.
 
 Sit in a car (the exact link works at rest; a partly pressed RT is only needed
 for the fallback scored finder). In `vise.log` you should see:
@@ -130,13 +130,16 @@ Checks, in order of importance:
 7. **Changing cars resets the gear.** While in manual, exit and enter another
    car (even one moving in 3rd): the new car starts in 1st / its lowest allowed
    forward gear.
-8. **LT is stock reverse.** Stop in 1st and hold LT: with the default
-   `reverse = stock`, the car backs up as in the base game. While moving, LT is
-   still only a brake.
-9. **Reverse as a gear (opt-in).** Set `reverse = gear`, stop, tap down from
-   1st → `R` on the display, then RT drives backwards. This is the experimental
-   path; stock is the proven one. If R will not engage, or engages but RT does
-   nothing, report the HUD and `engaged` values.
+8. **Complete stop rolls to 1st; LT reverse is stock.** Drive in 3rd–6th and
+   brake to a complete stop: the gear card rolls to 1st. Hold LT: the car backs
+   up through the game's own reverse path. While moving, LT is still only a
+   brake. Tapping up while stopped should hold the chosen gear until you move
+   again and stop once more.
+9. **Phone/call temporarily uses automatic.** In manual on the highway (say 6th),
+   open the phone or start a call: the HUD hides, B/X are released (B can end the
+   call), and the car shifts automatically while on the phone. End the phone/call:
+   the card returns in manual, holding whatever gear the car is in now (e.g. 1st
+   at a stoplight, 6th still on the highway).
 10. **Traffic and other cars are normal.** No traffic car should ever hold a
     gear; automatic traffic shifts normally.
 11. **Electric/no-gear vehicles** are left alone (`gears` in telemetry, and no
@@ -145,10 +148,10 @@ Checks, in order of importance:
 13. **B/X and menus.** While driving manual, B/X taps shift and do not trigger
     the game's own car actions. Open pause, map, phone and the VISE menu: B/X
     work in those menus and release back to the game; closing the menu does not
-    cause a shift. The gear card hides while any of those menus is open.
-14. **HUD.** Manual in a car shows only the gear number in the glass card; auto
-    and on foot hide it. `Input debug` (menu toggle, off by default) shows the
-    diagnostic strip when needed (`CT` should track `RT`).
+    cause a shift. The gear card hides while any of those menus/calls is open.
+14. **HUD.** Manual in a car shows only the gear number in the deep-purple/pink
+    glass card; auto and on foot hide it. `Input debug` (menu toggle, off by
+    default) shows the diagnostic strip when needed (`CT` should track `RT`).
 
 ### 3. Leaving the car
 
@@ -173,6 +176,9 @@ gear.
   faulted; at 8 faults the mod turns itself off for the session.
 - `vise-manuals: manual mode` / `vise-manuals: automatic mode (pass-through)`
   — real mode changes received from the script.
+- `vise-manuals: phone/call ended; resuming manual in the current gear` — the
+  phone gate cleared while in a car in manual; the plugin is waiting for a fresh
+  snapshot before re-arming the clamp.
 - A crash: nothing in the detour allocates or calls out, so first check another
   plugin hooking the same function, then whether the game build matches 1.0.2.1.
 - Any doubt: `VISE_MANUALS_DRY_RUN=1` reproduces the read-only behaviour without

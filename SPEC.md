@@ -76,21 +76,45 @@ For the player's gearbox only, in manual mode:
    `wanted`, `count`, `reverse`, `first`, ratio table).
 2. `held = clamp(selected_gear, min, max)` — the game's own limits, and therefore
    mission/script gear caps, always win.
-3. `lowest = held`; with `reverse = stock`, if `held == first` and the car has a
-   reverse index below `first`, `lowest = reverse` (preserves brake-to-reverse).
+3. `lowest = held`; if `held == first` and the car has a reverse index below
+   `first`, `lowest = reverse` (preserves the game's stock LT brake-to-reverse).
    Write `+0xdc = lowest` and `+0xd8 = held`.
 4. Call the original update.
 5. Write `+0xdc = min` and `+0xd8 = max` back. Nothing else in the game ever sees
    the changed limits.
 
-In automatic mode, when the mod is disabled or faulted off, the detour returns
-the original update immediately without reading or writing any gearbox state.
-On foot, in a gearless vehicle, or when the snapshot does not validate, steps
-3–5 are skipped and the mod is a pure pass-through.
+In automatic mode, when the mod is disabled or faulted off, **or while the phone
+is open / a call is active**, the detour returns the original update immediately
+without reading or writing any gearbox state. On foot, in a gearless vehicle, or
+when the snapshot does not validate, steps 3–5 are skipped and the mod is a pure
+pass-through. Clamping is also gated by `manual_ready`, an atomic armed by the
+tick only when a current manual selection is initialised and safe; transitions
+(mode switches, car changes, phone ending, re-identify) disarm it first so a
+physics thread can never hold a stale gear.
 
 When the player changes cars while in manual, the old selection is cleared and
 the new car starts from its lowest forward gear (normally 1st; mission/script
-gear caps still win), after a snapshot from the new car's gearbox arrives.
+gear caps still win), after a fresh snapshot from the new car's gearbox arrives.
+
+### Phone / calls: temporary automatic, resume in current gear
+
+The Luau script watches `vise.gameui.phone.is_open()` and
+`vise.gameui.phone.call_state().is_on_call`. When either is true it sends
+`phone_active: true` (and `ui_open: true`) to the plugin:
+
+- `ui_blocked` becomes true: the HUD hides, B/X are released so menu/call
+  buttons work, and shifts are ignored.
+- the detour sees `phone_active` and bypasses completely, so the stock automatic
+  transmission drives the car during the call (shifting and kickdown work).
+
+When the phone/call ends, the script sends `phone_active: false`. The native
+side disarms `manual_ready` before releasing the phone gate, clears the old
+selection, and waits for a snapshot published *after* that moment (sequence
+number comparison against `manual_init_seq`). It then adopts the car's current
+engaged gear (`adopt_if_needed` / `manual_start_gear`), so manual resumes in the
+gear the car is actually in — 1st at a stoplight or 6th on the highway — rather
+than the pre-call gear. If the car was changed while on the phone, that car's
+force-first rule still wins.
 
 ### Why a hook and not the native
 
@@ -151,24 +175,31 @@ scored throttle finder remains only as a fallback in manual mode when the exact
 pointer is unavailable; it is never used in automatic mode (the detour returns
 the original update immediately).
 
-## Gears and reverse
+## Gears and stop roll-to-first
 
 Indices are the game's: `reverse` (usually 0), `first` (usually 1) … `count-1`.
+The mod only ever selects forward gears (`>= lowest_forward`); it never selects
+the reverse index.
 
 - Upshift: `min(selected + 1, max)`. Refused at the top allowed gear.
-- Downshift: `selected - 1`, never below `first` — except from `first` to
-  `reverse`, allowed only when
-  - a reverse index exists,
-  - the player's vehicle speed is under **2.0 m/s**, and
-  - `reverse` mode is `gear`.
-- With `reverse = stock` (the default), the lowest allowed gear stays at the
-  reverse index while the held gear is `first`, so stopping in 1st and holding
-  LT reverses exactly as in the base game. Manual mode never adopts reverse on
-  entry: it starts from the lowest forward gear (`manual_start_gear`).
-- With `reverse = gear`, reverse is held like any other gear
-  (`min = max = reverse`), so RT drives backwards through the game's own
-  negative ratio. LT stays a brake. This path is still experimental.
-- From reverse, upshift returns to `first`.
+- Downshift: `selected - 1` when selected is above the lowest forward gear.
+  Downshifting at the lowest forward gear does nothing (no reverse selection,
+  not an error).
+- Reverse is exclusively the game's own path: while the held forward gear is
+  `first`, `+0xdc` stays at the reverse index (when one exists below `first`), so
+  stopping in 1st and holding LT backs up exactly as in the base game.
+- **Complete-stop roll to 1st:** `vm::StopTracker` (thresholds
+  `kStopSpeedMps = 0.05 m/s`, `kMovingSpeedMps = 0.25 m/s`) watches player speed.
+  Only after the car has been moving (> 0.25 m/s) and then crosses to a complete
+  stop (<= 0.05 m/s) does the tick roll the selection to `lowest_forward` when
+  the selected gear is higher. The tracker then disarms until the car moves
+  again, so manually shifting up while stopped is not fought. This happens only
+  in a vehicle, in manual, not on the phone, not awaiting a fresh snapshot, and
+  with a valid snapshot. Since the car is now in 1st, holding LT immediately
+  enters reverse through the stock path.
+- Manual entry adopts the car's current forward gear (or first if the box is in
+  reverse); changing cars resets to the lowest forward gear; returning from a
+  phone call adopts the current gear from the automatic box.
 
 There is no mod-side over-rev guard: downshifts are always passed to the game's
 own gearbox update and its limiter decides whether the revs are allowed. The
@@ -190,25 +221,29 @@ The same `ui_blocked` gate drives both input passthrough and HUD visibility:
 
 ```
 ui_blocked = paused(MISC::_GET_PAUSE_STATE_FLAGS)
-             || script ui_open (phone or pause/map state)
+             || script ui_open (phone/call or pause/map state)
+             || phone_active (phone open or call active)
              || VISE host is_menu_open()
 ```
 
 When `ui_blocked` is true, B/X are released and the gear card is hidden. The
-script also drops shift actions while its own `ui_open` is true, so a menu press
-does not become a shift when the menu closes.
+script also drops shift actions while its own `ui_open` is true, so a menu or
+call press does not become a shift when it closes. `phone_active` additionally
+bypasses manual clamping (see above).
 
 ## Settings owned by the plugin
 
 | Setting | Default | Effect |
 | :--- | :--- | :--- |
 | `enabled` | true | Off = pure pass-through |
-| `manual` | false at load | Sentinel `false` = automatic (bypass); `true` = manual (sent by Luau on load and mode changes) |
-| `reverse` | `stock` | `stock` leaves reverse to the game: in 1st the lowest allowed gear stays at the reverse index, so stopping and holding LT reverses as in the base game; `gear` makes R selectable |
+| `manual` | false at load | `false` = automatic (bypass); `true` = manual (sent by Luau on load and mode changes) |
 | `dry_run` | false | Identify and report, never write (menu-only, not saved by the script) |
 | `over_rev` | 115 (legacy) | Accepted in the range 100..200 and ignored; the game's limiter decides |
 
+The old `reverse` setting has been removed; a `reverse` key in old settings or
+payloads is ignored. There is no selectable R gear.
+
 Luau-only settings: `start_manual`, `pad_shift`, `hud`, `hud_corner` and
-`input_debug`. `reverse` and `over_rev` are stored in `vise.storage` and also
-sent to the plugin. `dry_run` is sent as a one-shot settings event when toggled
-in the menu.
+`input_debug`. `over_rev` is still stored in `vise.storage` and sent to the
+plugin for compatibility. `dry_run` is sent as a one-shot settings event when
+toggled in the menu.

@@ -24,6 +24,7 @@ local input_debug = {
     script_manual = manual,
     events = false,
     ui_open = false,
+    phone_active = false,
     pad_shift = settings.pad_shift,
     b_down = false,
     x_down = false,
@@ -129,14 +130,6 @@ local function bind_menu()
             controls.pad_shift = settings.pad_shift
             page:set_label("pad_shift", "Pad shift: " .. Settings.pad_shift_label(settings.pad_shift))
             save_settings()
-        end)
-
-    page:add_action("reverse", "Reverse: " .. Settings.reverse_label(settings.reverse),
-        "A gear you select, or the game's own brake-to-reverse.", function()
-            settings.reverse = Settings.next_reverse(settings.reverse)
-            page:set_label("reverse", "Reverse: " .. Settings.reverse_label(settings.reverse))
-            save_settings()
-            send_settings()
         end)
 
     page:add_toggle("dry_run", "Dry run (no writes)", "Identify and report only; never touch a gearbox.",
@@ -252,12 +245,31 @@ local function read_input(pad, raw, ui_open)
     }
 end
 
-local function game_ui_open()
-    if vise.gameui and vise.gameui.phone and type(vise.gameui.phone.is_open) == "function" then
-        local ok, open = pcall(vise.gameui.phone.is_open)
+-- Phone screen open or a call active (the phone UI may be hidden during a call,
+-- but the call state still reports is_on_call).
+local function game_phone_active()
+    local phone = vise.gameui and vise.gameui.phone
+    if not phone then
+        return false
+    end
+    if type(phone.is_open) == "function" then
+        local ok, open = pcall(phone.is_open)
         if ok and open == true then
             return true
         end
+    end
+    if type(phone.call_state) == "function" then
+        local ok, state = pcall(phone.call_state)
+        if ok and type(state) == "table" and state.is_on_call == true then
+            return true
+        end
+    end
+    return false
+end
+
+local function game_ui_open(phone_active)
+    if phone_active then
+        return true
     end
     if vise.native and type(vise.native.call) == "function" then
         local ok, paused = pcall(vise.native.call, "MISC::_GET_PAUSE_STATE_FLAGS", "->b")
@@ -275,10 +287,17 @@ vise.on_tick(function(dt)
     end
     clock = clock + step
 
-    local ui_open = game_ui_open()
+    local phone_active = game_phone_active()
+    if phone_active ~= input_debug.phone_active then
+        input_debug.phone_active = phone_active
+        raw_input = nil
+        emit(INPUT_EVENT, { phone_active = phone_active, manual = manual })
+    end
+
+    local ui_open = game_ui_open(phone_active)
     if ui_open ~= input_debug.ui_open then
         input_debug.ui_open = ui_open
-        raw_input = nil -- drop a B/X edge that belonged to the menu
+        raw_input = nil -- drop a B/X edge that belonged to the menu/phone
         emit(INPUT_EVENT, { ui_open = ui_open, manual = manual })
     end
 

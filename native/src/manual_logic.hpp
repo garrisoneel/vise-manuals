@@ -32,8 +32,13 @@ inline constexpr float kLimiterShare = 0.95f;
 // Seconds of physics steps after which a gearbox we stopped seeing is forgotten.
 inline constexpr int kStaleTicks = 90;
 
-// Reverse is only selectable with the car all but stopped.
-inline constexpr float kReverseMaxSpeedMps = 2.0f;
+// Coming to a complete stop in manual rolls the selection back to the lowest
+// forward gear, so the game's own brake-to-reverse path (LT in 1st) works.
+// Hysteresis: a car must have been moving above kMovingSpeedMps before crossing
+// kStopSpeedMps to trigger the roll-to-first, so shifting up at a standstill is
+// not fought.
+inline constexpr float kStopSpeedMps = 0.05f;
+inline constexpr float kMovingSpeedMps = 0.25f;
 
 inline constexpr float kRadToRpm = 9.549296585513721f;
 
@@ -71,8 +76,7 @@ struct Snapshot {
 // The write guard: the reference's `sane` checks, plus a readable ratio table.
 // `wanted`, the handling pointer and the engine/ratio values are not part of
 // it. They can be sentinels or zero while the game is between gears or a car is
-// starting, and rejecting the box for them left real cars unheld. The over-rev
-// guard already ignores a target with no usable ratio.
+// starting, and rejecting the box for them left real cars unheld.
 inline bool plausible(const Snapshot &s) noexcept
 {
     if (!s.readable || !s.ratios_ok)
@@ -122,7 +126,7 @@ inline int clamp_gear(int gear, int lo, int hi) noexcept
 
 // Manual mode starts from the gear in the box, but never from reverse or a
 // neutral index below first: a car at rest is put in its lowest forward gear.
-// Reverse is selected deliberately, not inherited from the game's stock state.
+// Reverse is never selected by the mod; the game's own path handles it.
 inline int manual_start_gear(const Snapshot &s) noexcept
 {
     const int low = lowest_forward(s);
@@ -155,9 +159,6 @@ enum class ShiftOutcome {
     None = 0,
     Ok,
     RefusedTop,
-    RefusedOverRev,
-    RefusedReverseSpeed,
-    RefusedNoReverse,
     RefusedLimit,
 };
 
@@ -240,10 +241,8 @@ class Selector {
         return result;
     }
 
-    ShiftResult down(const Snapshot &s, float speed_mps, bool reverse_is_gear,
-                     float over_rev_percent) noexcept
+    ShiftResult down(const Snapshot &s) noexcept
     {
-        (void)over_rev_percent; // kept for API compatibility; the game's own limiter decides
         ShiftResult result;
         if (mode_ != Mode::Manual || selected_ == kNoGear || !plausible(s))
             return result;
@@ -251,45 +250,20 @@ class Selector {
         const int low = lowest_forward(s);
         result.gear = selected_;
 
-        if (selected_ <= s.reverse && s.reverse != kNoGear) {
-            // Already in reverse; there is nothing below it.
+        // Reverse is never selected by the mod: the game's own path (stop in 1st
+        // and hold LT) stays in charge, so a downshift at the lowest forward gear
+        // is not an error and does nothing.
+        if (selected_ <= low) {
             result.outcome = ShiftOutcome::None;
             return result;
         }
 
-        if (selected_ > low) {
-            const int target = selected_ - 1;
-            if (target < s.min_gear) {
-                result.outcome = ShiftOutcome::RefusedLimit;
-                return result;
-            }
-            selected_ = target;
-            result.changed = true;
-            result.gear = selected_;
-            result.outcome = ShiftOutcome::Ok;
-            return result;
-        }
-
-        // In the lowest forward gear: reverse is the next one down.
-        if (!reverse_is_gear) {
-            // The game keeps its own reverse path (stopping in 1st and holding the
-            // brake); the mod does not select it, and a tap here is not an error.
-            result.outcome = ShiftOutcome::None;
-            return result;
-        }
-        if (s.reverse == kNoGear) {
-            result.outcome = ShiftOutcome::RefusedNoReverse;
-            return result;
-        }
-        if (speed_mps > kReverseMaxSpeedMps) {
-            result.outcome = ShiftOutcome::RefusedReverseSpeed;
-            return result;
-        }
-        if (s.reverse < s.min_gear) {
+        const int target = selected_ - 1;
+        if (target < s.min_gear) {
             result.outcome = ShiftOutcome::RefusedLimit;
             return result;
         }
-        selected_ = s.reverse;
+        selected_ = target;
         result.changed = true;
         result.gear = selected_;
         result.outcome = ShiftOutcome::Ok;
@@ -307,6 +281,32 @@ class Selector {
   private:
     Mode mode_ = Mode::Auto;
     int selected_ = kNoGear;
+};
+
+// Edge detector for "a moving car has come to a complete stop". update() returns
+// true only on the tick where the car crosses from moving (> kMovingSpeedMps)
+// to stopped (<= kStopSpeedMps), then re-arms once it moves again.
+struct StopTracker {
+    bool moving = false;
+
+    bool update(float speed_mps) noexcept
+    {
+        if (!(speed_mps == speed_mps)) // NaN: no state change
+            return false;
+        if (speed_mps > kMovingSpeedMps) {
+            moving = true;
+            return false;
+        }
+        if (speed_mps <= kStopSpeedMps) {
+            if (moving) {
+                moving = false;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void reset() noexcept { moving = false; }
 };
 
 // ---------------------------------------------------------------------------

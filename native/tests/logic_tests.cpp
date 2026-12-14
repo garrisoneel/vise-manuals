@@ -1,5 +1,5 @@
 // Host tests for the pure halves of VISE Manuals: the gearbox snapshot check,
-// gear selection, the over-rev guard, the player-gearbox identification and the
+// gear selection, stop roll-to-first, the player-gearbox identification and the
 // tiny JSON reader. No game, no VISE, no Windows.
 
 #include "../src/gearbox_read.hpp"
@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string_view>
 
 namespace {
@@ -238,7 +239,7 @@ void test_selector()
         vm::Snapshot s = car();
         CHECK(!sel.has_selection());
         CHECK(!sel.up(s).changed);
-        CHECK(!sel.down(s, 0.0f, true, 115.0f).changed);
+        CHECK(!sel.down(s).changed);
         CHECK(sel.applied(s) == vm::kNoGear);
     }
 
@@ -269,7 +270,7 @@ void test_selector()
         CHECK(up.changed);
         CHECK(up.gear == 3);
         CHECK(up.outcome == vm::ShiftOutcome::Ok);
-        auto down = sel.down(s, 0.0f, true, 115.0f);
+        auto down = sel.down(s);
         CHECK(down.changed);
         CHECK(down.gear == 2);
     }
@@ -307,80 +308,16 @@ void test_selector()
         CHECK(sel.applied(capped) == 3);
     }
 
-    TEST("selector: 1st down to reverse, stopped");
+    TEST("selector: down in the lowest forward gear does nothing (reverse is the game's)");
     {
         vm::Selector sel;
         vm::Snapshot s = car(7, 0, 0, 6, 1, 1);
         sel.set_mode(vm::Mode::Manual, s);
-        auto result = sel.down(s, 0.2f, true, 115.0f);
-        CHECK(result.changed);
-        CHECK(result.gear == 0);
-        CHECK(result.outcome == vm::ShiftOutcome::Ok);
-        CHECK(sel.applied(s) == 0);
-    }
-
-    TEST("selector: reverse is refused while moving");
-    {
-        vm::Selector sel;
-        vm::Snapshot s = car(7, 0, 0, 6, 1, 1);
-        sel.set_mode(vm::Mode::Manual, s);
-        auto result = sel.down(s, 12.0f, true, 115.0f);
+        auto result = sel.down(s);
         CHECK(!result.changed);
         CHECK(result.gear == 1);
-        CHECK(result.outcome == vm::ShiftOutcome::RefusedReverseSpeed);
-    }
-
-    TEST("selector: stock reverse mode leaves reverse to the game");
-    {
-        vm::Selector sel;
-        vm::Snapshot s = car(7, 0, 0, 6, 1, 1);
-        sel.set_mode(vm::Mode::Manual, s);
-        auto result = sel.down(s, 0.0f, false, 115.0f);
-        CHECK(!result.changed);
         CHECK(result.outcome == vm::ShiftOutcome::None);
-    }
-
-    TEST("selector: a car with no reverse cannot select one");
-    {
-        vm::Selector sel;
-        vm::Snapshot s = car(6, -1, 0, 5, 0, 0);
-        sel.set_mode(vm::Mode::Manual, s);
-        auto result = sel.down(s, 0.0f, true, 115.0f);
-        CHECK(!result.changed);
-        CHECK(result.outcome == vm::ShiftOutcome::RefusedNoReverse);
-    }
-
-    TEST("selector: entering manual in reverse starts in first");
-    {
-        vm::Selector sel;
-        vm::Snapshot s = car(7, 0, 0, 6, 0, 0);
-        sel.set_mode(vm::Mode::Manual, s);
-        CHECK(sel.selected() == 1);
-        auto result = sel.down(s, 0.0f, true, 115.0f);
-        CHECK(result.changed);
-        CHECK(result.gear == 0);
-    }
-
-    TEST("selector: out of reverse goes to the lowest forward gear");
-    {
-        vm::Selector sel;
-        vm::Snapshot s = car(7, 0, 0, 6, 1, 1);
-        sel.set_mode(vm::Mode::Manual, s);
-        CHECK(sel.down(s, 0.0f, true, 115.0f).gear == 0);
-        auto result = sel.up(s);
-        CHECK(result.changed);
-        CHECK(result.gear == 1);
-    }
-
-    TEST("selector: down in reverse does nothing");
-    {
-        vm::Selector sel;
-        vm::Snapshot s = car(7, 0, 0, 6, 1, 1);
-        sel.set_mode(vm::Mode::Manual, s);
-        CHECK(sel.down(s, 0.0f, true, 115.0f).gear == 0);
-        auto result = sel.down(s, 0.0f, true, 115.0f);
-        CHECK(!result.changed);
-        CHECK(result.outcome == vm::ShiftOutcome::None);
+        CHECK(sel.applied(s) == 1);
     }
 
     TEST("selector: downshifts are left to the game's own limiter");
@@ -389,7 +326,7 @@ void test_selector()
         vm::Snapshot s = car(7, 0, 0, 6, 2, 2);
         s.engine_speed = 620.0f; // near the limiter in 2nd
         sel.set_mode(vm::Mode::Manual, s);
-        auto result = sel.down(s, 10.0f, true, 115.0f);
+        auto result = sel.down(s);
         CHECK(result.changed);
         CHECK(result.gear == 1);
         CHECK(result.outcome == vm::ShiftOutcome::Ok);
@@ -446,6 +383,60 @@ void test_selector()
         sel.reset_to_first(s);
         CHECK(!sel.has_selection());
         CHECK(sel.applied(s) == vm::kNoGear);
+    }
+}
+
+void test_stop_tracker()
+{
+    TEST("stop tracker: a moving car coming to a complete stop triggers once");
+    {
+        vm::StopTracker tracker;
+        CHECK(!tracker.update(10.0f));
+        CHECK(!tracker.update(0.2f));
+        CHECK(tracker.update(0.05f));
+        CHECK(!tracker.update(0.0f));
+    }
+
+    TEST("stop tracker: a car already stopped does not trigger");
+    {
+        vm::StopTracker tracker;
+        CHECK(!tracker.update(0.0f));
+        CHECK(!tracker.update(0.05f));
+        CHECK(!tracker.update(0.0f));
+    }
+
+    TEST("stop tracker: no trigger from small speed noise below moving threshold");
+    {
+        vm::StopTracker tracker;
+        CHECK(!tracker.update(0.15f));
+        CHECK(!tracker.update(0.0f));
+    }
+
+    TEST("stop tracker: re-arms after driving again");
+    {
+        vm::StopTracker tracker;
+        CHECK(!tracker.update(1.0f));
+        CHECK(tracker.update(0.0f));
+        CHECK(!tracker.update(0.0f));
+        CHECK(!tracker.update(0.6f));
+        CHECK(tracker.update(0.0f));
+    }
+
+    TEST("stop tracker: reset clears the moving state");
+    {
+        vm::StopTracker tracker;
+        CHECK(!tracker.update(3.0f));
+        tracker.reset();
+        CHECK(!tracker.update(0.0f));
+    }
+
+    TEST("stop tracker: NaN is ignored");
+    {
+        vm::StopTracker tracker;
+        CHECK(!tracker.update(3.0f));
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        CHECK(!tracker.update(nan));
+        CHECK(tracker.update(0.0f));
     }
 }
 
@@ -808,6 +799,7 @@ int main()
     test_clamp_and_lowest();
     test_over_rev();
     test_selector();
+    test_stop_tracker();
     test_identity();
     test_finder();
     test_gearbox_memory();

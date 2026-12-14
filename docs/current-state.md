@@ -1,9 +1,9 @@
 # Current state — working exact gearbox link and manual control
 
-_Release 1.0.0. Last verified in game: build 1.0.2.1, VISE 0.5.2 layer._
+_Release 1.1.0. Verified in game: build 1.0.2.1, VISE 0.5.2 layer._
 
-Installed `.asi` SHA-256 for this state:
-`5B38783778EBA495D55368C34DED9A5D2077C2AEA7BD16C2B4CC79A6D0F8C60F`
+Current installed `.asi` SHA-256:
+`7D307A1F25D0E057A20B7B7565D09A02489627F93588CA840A685FD53D285FD1`
 (it will change whenever the native plugin is rebuilt).
 
 The exact player-vehicle → gearbox link is working in game. Manual gear holding
@@ -22,25 +22,35 @@ pass-through.
 - **Manual gear holding:** B/X taps (or PageUp/PageDown) shift the held gear;
   the game's own gearbox update does the shift, clutch, torque cut and limiter.
   No over-rev blocking: a downshift is always accepted and the game's limiter
-  decides what happens.
-- **Reverse is stock** by default (stop in 1st, hold LT). `reverse = gear` is
-  still an opt-in experiment.
-- **Automatic is untouched:** in automatic mode, or when the mod is disabled or
-  faulted off, the detour calls the original update immediately without reading
-  or writing any gearbox state. Traffic is never touched.
+  decides what happens. Downshifting at the lowest forward gear does nothing.
+- **Complete stop rolls to 1st:** after moving above `0.25 m/s`, braking to a
+  complete stop (`<= 0.05 m/s`) automatically selects the lowest forward gear
+  (normally 1st) once, so the game's own LT brake-to-reverse works from any
+  gear. Shifting up while stopped is not overridden until the car moves again.
+- **Reverse is the game's path only:** the reverse setting/action was removed;
+  the mod never selects R. Stopping in 1st and holding LT backs up as in stock.
+- **Phone/calls temporarily revert to stock automatic:** while the phone is open
+  or a call is active, the detour bypasses completely, B/X are released and the
+  HUD hides. When the phone/call ends, manual resumes in whatever gear the car
+  is currently in (1st at a stoplight, 6th on the highway), not the pre-call
+  selection.
+- **Automatic is untouched:** in automatic mode, when the mod is disabled or
+  faulted off, or while on the phone, the detour calls the original update
+  immediately without reading or writing any gearbox state. Traffic is never
+  touched.
 - **Car changes reset the gear:** changing cars while in manual clears the
   selection and starts the new car in its lowest forward gear (normally 1st;
-  mission/script gear caps still win). It waits for a snapshot from the new
-  car's gearbox before applying it.
-- **B/X suppression:** while driving manual, B and X are masked from the game
-  through VISE's xinput bridge; in pause/phone/map/VISE menus they are released
-  and menu presses are ignored by the shift logic.
+  mission/script gear caps still win). It waits for a fresh snapshot from the
+  new car's gearbox before applying it.
+- **B/X suppression:** while driving manual (and not on the phone), B and X are
+  masked from the game through VISE's xinput bridge; in pause/phone/call/map/
+  VISE menus they are released and menu presses are ignored by the shift logic.
 - **HUD:** hidden in automatic, on foot, and whenever the B/X passthrough UI
-  gate is active (pause menu, map, phone, VISE overlay menu). In manual driving
-  it is a compact GTA VI-inspired dark glass card showing only the selected
-  gear number. Input debugging is still available as a menu toggle, off by
-  default. The gear number uses the bundled `Roboto-Medium.ttf` (falls back to
-  the overlay font if unavailable).
+  gate is active (pause menu, map, phone/call, VISE overlay menu). In manual
+  driving it is a compact GTA VI-inspired deep-purple glass card with a
+  pink/lilac accent showing only the selected gear number. Input debugging is a
+  menu toggle, off by default. The gear number uses the bundled
+  `Roboto-Medium.ttf` (falls back to the overlay font if unavailable).
 
 ## Exact vehicle → gearbox chain (build 1.0.2.1)
 
@@ -107,12 +117,28 @@ gear at the redline. The signature above fixes that; `CT` in telemetry is now
 
 ## Per-update behavior
 
-- Automatic / disabled / faulted off: return `original(...)` immediately; no
-  gearbox read or write.
+- Automatic / disabled / faulted off / phone active: return `original(...)`
+  immediately; no gearbox read or write. Manual selection is armed only when
+  `manual_ready` is true.
 - Manual: only the exact gearbox pointer matches. Read a snapshot, clamp
-  `+0xdc` (lowest allowed) and `+0xd8` (highest allowed) to the selected gear
-  (with stock reverse allowed while held in 1st), call `original(...)`, restore
-  the saved range. Only those two fields are ever written.
+  `+0xdc` (lowest allowed) and `+0xd8` (highest allowed) to the selected forward
+  gear (with the reverse index allowed while held in 1st so stock LT reverse
+  works), call `original(...)`, restore the saved range. Only those two fields
+  are ever written. A complete stop rolls the selection to the lowest forward
+  gear once; `manual_ready` disarms across phone/mode/car transitions until a
+  fresh snapshot is adopted.
+
+## Phone / call flow
+
+- Script checks `vise.gameui.phone.is_open()` and
+  `call_state().is_on_call`; on change it emits `{phone_active=..., manual=...}`
+  (plus `ui_open` for the shared UI gate).
+- Native on `phone_active: true`: `manual_ready=false`, `phone_active=true`;
+  detour bypasses (stock automatic), `ui_blocked` hides HUD/releases B/X.
+- Native on `phone_active: false`: `manual_ready=false` **before** clearing
+  `phone_active`; tick clears selection and waits for a snapshot with a higher
+  sequence number, then adopts the current engaged gear and re-arms
+  `manual_ready`. A car change during the call keeps its force-first rule.
 
 ## Log lines to check
 
@@ -125,9 +151,6 @@ gear at the redline. The signature above fixes that; `CT` in telemetry is now
 
 ## Still open / next
 
-- Confirm automatic shifting (player and traffic) in game after the 1.0.0 ABI
-  signature fix; manual and the exact link are the verified parts.
-- Reverse-as-a-gear (`reverse = gear`) is still experimental.
 - Adding more gear info to the HUD later if wanted.
 - Luau test suites exist in `tests/luau/` but need the standalone `luau` CLI
-  (not installed on the build machine at 1.0.0).
+  (not installed on the build machine). Native checks currently: 382.
