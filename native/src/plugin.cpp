@@ -501,18 +501,37 @@ const char *why(vise_status_t status) noexcept
     }
 }
 
+// The header is ABI 1.6, but every call into the host is slot-checked, so an
+// older host can load the plugin, be told there are no hooks and stay harmless.
+// Only the parts this plugin actually needs are required up front.
+vise_status_t accept_host(const vise_host_api_v1 *host) noexcept
+{
+    if (host == nullptr)
+        return VISE_ERR_INVALID_ARG;
+    if (host->abi_major != VISE_ABI_MAJOR)
+        return VISE_ERR_ABI_MISMATCH;
+    if (host->size < offsetof(vise_host_api_v1, invoke_native) +
+                         sizeof(host->invoke_native))
+        return VISE_ERR_ABI_MISMATCH;
+    return VISE_OK;
+}
+
 } // namespace
 
 VISE_PLUGIN_ENTRY(const vise_host_api_v1 *host, vise_plugin_info_v1 *info)
 {
     const vise::Host api(host);
-    if (const auto status = api.check(); status != VISE_OK)
+    if (const auto status = accept_host(host); status != VISE_OK)
         return status;
     if (g_started)
         return VISE_ERR_ALREADY_REGISTERED;
     if (const auto status = vise::fill_info(info, "vise-manuals", "0.1.0", "gneel");
         status != VISE_OK)
         return status;
+
+    // We need 1.1 (natives). Declaring that instead of the header's 1.6 is what
+    // lets a 1.5 host accept the plugin and run it as a no-op.
+    info->abi_minor = 1;
 
     g_host = api;
 
