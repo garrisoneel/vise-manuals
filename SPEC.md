@@ -121,9 +121,14 @@ tracking blocks and the HUD hides):
   stock automatic transmission drives the car during the call or gunfight
   (shifting and kickdown work).
 
-When the phone/call ends or the weapon is lowered, the script sends
-`phone_active: false` / `weapon_out: false`. The native side disarms
-`manual_ready` before releasing the gate, clears the old selection, and waits
+The native tick also watches the phone HUD screens (`cellphone`,
+`cellphone_camera`); when one becomes active it sets `phone_screen_open`
+(disarming `manual_ready` before clearing it) and folds it into the same
+`stock_auto` path, so phones opened directly into a text/app are covered too.
+
+When the phone/call ends, the phone screen closes or the weapon is lowered, the
+script/native side disarms `manual_ready` before releasing the gate, clears the
+old selection, and waits
 for a snapshot published *after* that moment (sequence number comparison
 against `manual_init_seq`). It then adopts the car's current engaged gear
 (`adopt_if_needed` / `manual_start_gear`), so manual resumes in the gear the car
@@ -261,27 +266,49 @@ The same `ui_blocked` gate drives both input passthrough and HUD visibility:
 ```
 ui_blocked = paused(MISC::_GET_PAUSE_STATE_FLAGS)
              || script ui_open (phone/call, weapon out, LB/D-pad prompt hold or pause/map state)
-             || phone_active (phone open or call active)
+             || phone_active (VISE phone-home open or call active)
+             || phone_screen_open (cellphone/cellphone_camera HUD screen active)
              || weapon_out (non-melee weapon out)
              || VISE host is_menu_open()
-             || shop_menu_open (visible HUD screen ShopMenu)
+             || shop_menu_open (active HUD screen ShopMenu)
+             || list_menu_open (game vertical list menu, e.g. service station)
 ```
 
-`shop_menu_open` is read from the game's HUD screen table on the script tick
-only while in a vehicle (build 1.0.2.1, direct reads inside the SEH guard — no
-per-pointer `VirtualQuery` calls, no game calls):
+`shop_menu_open`, `phone_screen_open` and the other HUD screen checks are read
+from the game's HUD screen table on the script tick only while in a vehicle
+(build 1.0.2.1, direct reads inside the SEH guard — no per-pointer `VirtualQuery`
+calls, no game calls):
 
 1. `manager = *(void**)(image_base + 0x0999ABD8)`
 2. `entries = *(void**)(manager + 0x20)`, `count = *(uint16_t*)(manager + 0x28)`
    — a JOAAT-sorted array of 16-byte entries `{ u32 hash; u32 pad; void*
    component }`.
-3. Binary-search for `ShopMenu = 0x4CE02008` and take the entry's component.
-4. Visibility matches the game's screen check (`0x052295A0` through the screen's
-   state getter): `vtable+0x28 == image_base + 0x04DF8430`, `u8 [component+0x3A]
-   == 2`, `u16 [component+0x38] == 0`, and `vis = u32 [component+0x34]` satisfies
-   `(vis & 2) || !(vis & 1)`.
+3. Binary-search for the screen hash and take the entry's component.
+4. Check `vtable+0x28 == image_base + 0x04DF8430` and state byte
+   `[component+0x3A] == 2 || 3` (matching the game's `0x06E5D0 -> 0x555BDF0`
+   helper; state 1 is closed, 3 is the closing animation).
 
-`ShopMenu` covers Pay 'n' Spray, auto shop and mod shop menus. When `ui_blocked`
+`ShopMenu = 0x4CE02008` covers Pay 'n' Spray, auto shop and mod shop menus.
+`cellphone = 0xC44A10D7` and `cellphone_camera = 0x85F484DE` are checked the
+same way: either active sets `phone_screen_open`, which is part of
+`stock_auto`, so a phone opened directly into an app/text prompt (without VISE's
+phone-home registration, which is all `vise.gameui.phone.is_open()` tracks)
+bypasses manual clamping to stock automatic, releases B/X and hides the HUD, and
+resumes manual in the current gear when it closes.
+
+The game's vertical list menu (service station REFUEL / REPAIR / BACK, shop
+lists, fridge/cupboard lists, etc.) is not in the HUD screen table. The tick
+reads the global UI manager (the singleton used by
+`HUD::_OPEN_LIST_MENU_AT_COORDS`):
+
+1. `manager = *(void**)(image_base + 0x074F8AE8)` (SEH-guarded direct reads)
+2. `rows = *(uint32_t*)(manager + 0x16C)`, `items = *(void**)(manager + 0x170)`
+
+A row count of `1..64` with a non-null `items` pointer means the list menu is
+open (`list_menu_open`), which joins `ui_blocked` (B/X released so B can back
+out, HUD hidden). On foot these native checks are skipped.
+
+When `ui_blocked`
 is true, B/X are released and the gear card is hidden. The script also drops
 shift actions while its own `ui_open` is true and treats telemetry `ui_blocked`
 (which includes VISE overlay and shop screens) as input-blocking, cancelling
@@ -295,15 +322,16 @@ stays hidden for one-gear vehicles.
 
 On the Luau side, holding **LB** or **any D-pad direction** opens the game's
 prompt/wheel rows and option screens, which sit in the bottom corner and use
-B/X. The script sets `prompt_held` (used by the HUD callback to hide the gear
-card immediately, and kept true for `PROMPT_HOLD_LINGER = 0.5 s` after release
-so the card waits for the game's prompt animations to finish) and folds the
-prompt into `ui_open` so the native side releases the B/X mask via `ui_blocked`,
+B/X. The prompt latches only after the button has been held for
+`PROMPT_HOLD_DELAY = 0.5 s` (so quick taps, including D-pad shift taps with
+`pad_shift = dpad`, leave the HUD and B/X alone). Once latched, `prompt_latched`
+is exposed as `prompt_held` (used by the HUD callback to hide the gear card) and
+folded into `ui_open` so the native side releases the B/X mask via `ui_blocked`,
 while script-side `block_input` drops raw edges and cancels pending taps
-(`Controls:cancel`); closing the prompt does not cause a shift. The input gate
-itself still releases with the button (no linger). With `pad_shift = dpad`, a
-D-pad direction must be held past `DPAD_PROMPT_HOLD = 0.25 s` before it blocks,
-so quick D-pad taps still shift.
+(`Controls:cancel`); closing the prompt does not cause a shift. After release
+the latch stays active for `PROMPT_HOLD_LINGER = 0.5 s` (re-pressing keeps it
+active), so both the input gate and the card wait for the game's slow
+prompt/wheel close animation before returning.
 
 ## Settings owned by the plugin
 

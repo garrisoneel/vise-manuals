@@ -1,13 +1,16 @@
 # Current state — working exact gearbox link and manual control
 
-_Release 1.2.0 (verified in game: build 1.0.2.1, VISE 0.5.2 layer; builds on
+_Release 1.2.1 (verified in game: build 1.0.2.1, VISE 0.5.2 layer; builds on
 the 1.1.0 exact link, manual holding and phone/call resume, and adds one-gear
-automatic, shop-menu gate, braking-only tunable near-stop roll, weapon-out
-temporary automatic, LB/any-D-pad prompt gating with 0.5 s HUD linger and the
-tick/detour overhead reductions; the in-game FPS improvement was confirmed)._
+automatic, shop-menu and game list-menu gates (service stations), direct
+cellphone-screen detection for text/app phone opens, braking-only tunable
+near-stop roll, weapon-out temporary automatic, LB/any-D-pad prompt latch —
+0.5 s hold to engage, 0.5 s after release to return — and tick/detour overhead
+reductions including the minimal auto/foot paths; the in-game FPS improvement
+was confirmed)._
 
 Release source `.asi` SHA-256 (also the installed layer hash):
-`B8F067C12F1E30765A46DE5DFDFA4553E67832D4090FC3CE7785569B52918D44`
+`D5E7A279BF8ACDB4D029F95194F3F59B62571B5741154075FDEEC5D1BFB399A5`
 (it will change whenever the native plugin is rebuilt).
 
 The exact player-vehicle → gearbox link is working in game. Manual gear holding
@@ -68,22 +71,32 @@ pass-through.
   new car's gearbox before applying it.
 - **B/X suppression:** while driving manual (and not in temporary auto:
   phone/call/weapon out), B and X are masked from the game through VISE's xinput
-  bridge; in pause/phone/call/weapon-out/map/VISE menus, shop menus
-  (Pay 'n' Spray / auto shop / mod shop) and while holding **LB** or **any
-  D-pad direction** (prompt/wheel options that use B/X) they are released and
-  those presses are ignored by the shift logic. With `pad_shift = dpad`, quick
-  D-pad taps shift and only a hold past 0.25 s enters the prompt gate.
-- **Shop-menu gate:** the tick reads the HUD screen table
-  (`image_base + 0x0999ABD8`, manager `+0x20` entries / `+0x28` count, 16-byte
-  sorted entries) and checks `ShopMenu = 0x4CE02008` visibility
-  (`vtable+0x28 == image_base + 0x04DF8430`, `+0x3A == 2`, `+0x38 == 0`,
-  `+0x34` visibility bits `(vis & 2) || !(vis & 1)`) under SEH +
-  `VirtualQuery` guards. Visible ShopMenu sets `ui_blocked`: B/X released, HUD
-  hidden, script drops raw edges/cancels pending taps.
+  bridge; in pause/phone/call/direct-phone-screen/weapon-out/map/VISE menus,
+  shop menus (Pay 'n' Spray / auto shop / mod shop), the game's list menu
+  (service stations REFUEL / REPAIR / BACK etc.) and while the **LB** or
+  **any D-pad direction** prompt is latched they are released and those presses
+  are ignored by the shift logic. The prompt latches after 0.5 s of hold and
+  stays latched until 0.5 s after release; quick taps (including D-pad shift
+  taps with `pad_shift = dpad`) never latch.
+- **Shop-menu / list-menu / direct phone-screen gate:** the tick reads the HUD
+  screen table (`image_base + 0x0999ABD8`, manager `+0x20` entries / `+0x28`
+  count, 16-byte sorted entries) with direct SEH-guarded reads and checks
+  getter `vtable+0x28 == image_base + 0x04DF8430` + state byte `2 || 3` for
+  `ShopMenu = 0x4CE02008` and the phone screens `cellphone = 0xC44A10D7` /
+  `cellphone_camera = 0x85F484DE`. The phone screens set `phone_screen_open`
+  in the same temporary-auto path as `phone_active` (covers a phone opened
+  directly into a text/app where `vise.gameui.phone.is_open()` stays false).
+  The service station REFUEL / REPAIR / BACK screen is the game's vertical
+  list menu (not in the HUD screen table): the tick reads the global UI
+  manager at `image_base + 0x074F8AE8` (`+0x16C` row count, `+0x170` item
+  pointer; SEH-guarded) and treats rows > 0 as `list_menu_open`. Shop, list and
+  phone screens all set `ui_blocked`: B/X released, HUD hidden, script drops
+  raw edges/cancels pending taps.
 - **HUD:** hidden in automatic, on foot, one-gear cars, with a weapon out,
-  while **LB** or **any D-pad direction** is held and for 0.5 s after release
-  (so the game's button-prompt/wheel rows and options finish animating out
-  before the card returns), and whenever the shared UI gate is active (pause
+  while the **LB** or **any D-pad direction** prompt is latched (after 0.5 s of
+  hold and until 0.5 s after release, so it stays up while the prompt opens and
+  waits for the game's button-prompt/wheel rows and options to finish animating
+  out before returning), and whenever the shared UI gate is active (pause
   menu, map, phone/call, VISE overlay menu, shop menus). In manual driving it is
   a compact GTA VI-inspired
   deep-purple glass card with a pink/lilac accent showing only the selected gear
@@ -92,14 +105,17 @@ pass-through.
   unavailable).
 - **Performance / tick cost:** in manual with an exact link, the detour returns
   every traffic gearbox before reading memory; on foot with no exact link it
-  returns before reading too. On foot the native tick skips the pause native and
-  shop-menu check (direct SEH-guarded reads in vehicle, no per-pointer
-  `VirtualQuery`). Raw B/X events only fire on state changes; throttle/brake
-  events only in a vehicle, on changes plus a 10 Hz keepalive; weapon/pause
-  native queries and pad-axis reads are skipped on foot; telemetry flushes
-  immediately on `in_vehicle` changes; the HUD callback returns before querying
-  the viewport when nothing is drawn and caches the font/measurement; the menu
-  bridge polls at 10 Hz.
+  returns before reading too. Automatic mode takes a minimal pass-through tick
+  (no player/vehicle query, exact-link resolution, pause/shop/list/phone screen
+  reads, raw input poll or snapshot read; just event handling and a 10 Hz
+  telemetry heartbeat with a low-rate in-vehicle query). Manual on foot skips
+  the HUD screen table, pause native, list-menu reads, snapshot read and raw
+  poll. Raw B/X is polled/emitted only while masking is active (telemetry
+  `masked`; script prefers raw only then); throttle/brake events only while
+  manual in a vehicle, on changes plus a 10 Hz keepalive; weapon/pause native
+  queries, prompt D-pad reads and pad-axis events are skipped in auto/on foot;
+  the HUD callback returns before querying the viewport when nothing is drawn
+  and caches font/measurement; the menu bridge polls at 10 Hz.
 
 ## Exact vehicle → gearbox chain (build 1.0.2.1)
 
@@ -183,7 +199,9 @@ gear at the redline. The signature above fixes that; `CT` in telemetry is now
 
 - Script checks `vise.gameui.phone.is_open()` and
   `call_state().is_on_call`; on change it emits `{phone_active=..., manual=...}`
-  (plus `ui_open` for the shared UI gate).
+  (plus `ui_open` for the shared UI gate). Independently the native tick checks
+  the `cellphone`/`cellphone_camera` HUD screens and sets `phone_screen_open`
+  (into `stock_auto`) for direct text/app phone opens.
 - Script checks `WEAPON::IS_PED_ARMED(PLAYER::PLAYER_PED_ID, 6)` (non-melee
   weapon out); on change it emits `{weapon_out=..., manual=...}` (plus
   `ui_open`). Both flags share the tick's `stock_auto = phone_active ||
@@ -221,7 +239,13 @@ gear at the redline. The signature above fixes that; `CT` in telemetry is now
   resumes in the current gear. Melee weapons should not trigger it.
 - In-game check that holding LB or any D-pad direction hides the gear card,
   releases B/X so prompt/option screens (e.g. mission autotrigger option) can
-  use X/B, and returns to manual with no shift on release.
+  use X/B, and returns to manual with no shift on release (0.5 s hold to
+  engage, 0.5 s release linger).
+- In-game check of the service station list menu (REFUEL / REPAIR / BACK):
+  HUD hidden, B backs out, no shift on close, manual resumes normally.
+- In-game check of a text prompt that opens the phone directly into the text
+  app: HUD hidden, B/X released, stock automatic drives while open, manual
+  resumes in the current gear on close.
 - FPS check after the tick/detour reductions (especially on foot): if FPS is
   still lower with `vise_manuals` in auto/unloaded, the remaining cost is VISE
   itself or another mod rather than this package.

@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.2.1
+
+- **Further idle/auto/foot tick trimming.** Automatic-mode ticks now take a
+  minimal pass-through path: no player/vehicle query every tick, no exact
+  gearbox resolution, no pause/shop/list/phone screen reads, no raw XInput
+  poll and no snapshot read; only pending mode/forget handling, input
+  unmasking, and a 10 Hz telemetry heartbeat (with a low-rate in-vehicle query
+  at heartbeat time) run. Manual on foot skips the HUD screen table, pause
+  native, list-menu reads, snapshot read and raw poll too. Raw B/X polling and
+  events now run only while the plugin is actually masking B/X (telemetry has a
+  `masked` flag the script uses to decide whether to prefer raw input over the
+  normal pad API). The script skips phone/weapon/pause native queries, prompt
+  pad reads and pad-axis events in automatic mode, and only reads pad axes
+  while manual in a vehicle.
+- **Game list menu (service stations etc.) and direct phone screens join the
+  UI gate.** The service station REFUEL / REPAIR / BACK screen is the game's
+  vertical list menu, not a HUD-screen-table entry. The tick reads the global
+  UI manager (`image_base + 0x074F8AE8`, list row count at `+0x16c` and item
+  array pointer at `+0x170`, all SEH-guarded); while it has rows the list menu
+  is open, so `ui_blocked` releases B/X (B backs out) and hides the HUD. The
+  phone HUD screens (`cellphone = 0xC44A10D7`, `cellphone_camera = 0x85F484DE`)
+  are now read from the HUD screen table (state byte 2 or 3 after the getter
+  check) and treated as `phone_screen_open`: a phone opened directly into an
+  app/text prompt (without VISE's phone-home object, so `phone.is_open()` is
+  false) bypasses manual to stock automatic, releases B/X, hides the HUD and
+  resumes in the current gear on close. `ShopMenu` now uses the same game
+  state-byte check (`+0x3A == 2 || 3`); the old extra visibility-bits/word
+  check is gone.
+- **Prompt/HUD timing clarified.** Holding LB or any D-pad direction now latches
+  the prompt only after **0.5 s** of hold (quick taps, including D-pad shift
+  taps, leave the HUD and B/X alone), and the latched state stays active until
+  the button has been **released for 0.5 s** (re-pressing keeps it active). Both
+  the gear-card hide and the B/X prompt gate follow that latch, so the card
+  stays up while the prompt is first opening and does not return until the
+  game's prompt/wheel rows have finished animating out.
+
 ## 1.2.0
 
 - **Tick/detour overhead reduced (FPS work).** The gearbox detour no longer

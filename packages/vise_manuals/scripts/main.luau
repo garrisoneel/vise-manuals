@@ -26,6 +26,7 @@ local input_debug = {
     ui_open = false,
     phone_active = false,
     weapon_out = false,
+    masked = false,
     prompt_held = false,
     native_blocked = false,
     block_input = false,
@@ -44,11 +45,12 @@ local input_debug = {
     last = "",
     last_age = 0,
 }
-local DPAD_PROMPT_HOLD = 0.25
+local PROMPT_HOLD_DELAY = 0.5
 local PROMPT_HOLD_LINGER = 0.5
 local clock = 0.0
-local dpad_hold = 0.0
+local prompt_hold = 0.0
 local prompt_linger = 0.0
+local prompt_latched = false
 local sync_accum = 0.0
 local resend_accum = 0.0
 local input_send_accum = 0.0
@@ -360,49 +362,62 @@ vise.on_tick(function(dt)
     end
     clock = clock + step
 
-    local pad = read_pad()
-    local dpad_any = pad_down(pad, "DPAD_UP") or pad_down(pad, "DPAD_DOWN")
-        or pad_down(pad, "DPAD_LEFT") or pad_down(pad, "DPAD_RIGHT")
-    local lb_down = pad_down(pad, "LB")
-    if dpad_any then
-        dpad_hold = dpad_hold + step
-    else
-        dpad_hold = 0.0
-    end
-    -- Holding LB or any D-pad direction opens the game's prompt/wheel rows and
-    -- options. Hide the gear card at once, and treat it as an open UI gate so
-    -- B/X are released back to the game and shift edges are dropped. With
-    -- pad_shift = dpad, a quick D-pad tap must still shift, so only block once
-    -- the direction has been held past the prompt threshold.
-    local prompt_down = lb_down or dpad_any
-    if prompt_down then
-        prompt_linger = PROMPT_HOLD_LINGER
-    else
-        prompt_linger = math.max(0.0, prompt_linger - step)
-    end
-    -- Keep the gear card hidden for a short linger after release: the game's
-    -- prompt/wheel rows animate out slowly, and the card would otherwise pop
-    -- back in before those UI elements are gone. The input gate itself (below)
-    -- still releases with the button so driving input returns immediately.
-    input_debug.prompt_held = prompt_down or prompt_linger > 0.0
-    local dpad_blocks = dpad_any
-        and (settings.pad_shift ~= "dpad" or dpad_hold >= DPAD_PROMPT_HOLD)
-    local prompt_blocks = lb_down or dpad_blocks
-
     local have_telemetry = type(telemetry) == "table"
     local in_vehicle = have_telemetry and telemetry.in_vehicle == true
+    local manual_active = manual == true
+    local pad = read_pad()
+    -- LB or any D-pad direction opens the game's prompt/wheel rows and options;
+    -- only tracked in manual (the card is hidden in auto and shifts are ignored).
+    -- The prompt only takes over once the button has been held for 0.5 s (quick
+    -- taps, including D-pad shift taps, leave the HUD and B/X alone), and then
+    -- stays active until it has been released for 0.5 s so the card waits for
+    -- the game's slow prompt/wheel close animation. While active it hides the
+    -- gear card and enters the script ui_open gate (B/X released, shift edges
+    -- dropped and pending taps cancelled).
+    local prompt_down = false
+    if manual_active then
+        local dpad_any = pad_down(pad, "DPAD_UP") or pad_down(pad, "DPAD_DOWN")
+            or pad_down(pad, "DPAD_LEFT") or pad_down(pad, "DPAD_RIGHT")
+        local lb_down = pad_down(pad, "LB")
+        prompt_down = lb_down or dpad_any
+    end
+    if prompt_down then
+        prompt_hold = prompt_hold + step
+        if prompt_latched then
+            prompt_linger = PROMPT_HOLD_LINGER
+        elseif prompt_hold >= PROMPT_HOLD_DELAY then
+            prompt_latched = true
+            prompt_linger = PROMPT_HOLD_LINGER
+        end
+    else
+        prompt_hold = 0.0
+        if prompt_latched then
+            prompt_linger = math.max(0.0, prompt_linger - step)
+            if prompt_linger <= 0.0 then
+                prompt_latched = false
+            end
+        end
+    end
+    input_debug.prompt_held = prompt_latched
+    local prompt_blocks = prompt_latched
 
-    local phone_active = game_phone_active()
+    -- Phone/weapon/pause native checks only matter while driving manual in a
+    -- vehicle. In auto they are skipped (detour is already pass-through, HUD is
+    -- hidden, B/X are unmasked), and on foot the phone/weapon/pause state does
+    -- not affect the manual gearbox. Keep checking an already-open flag so it
+    -- can clear after switching to auto or leaving the car.
+    local phone_active = false
+    if (manual_active and in_vehicle) or input_debug.phone_active or not have_telemetry then
+        phone_active = game_phone_active()
+    end
     if phone_active ~= input_debug.phone_active then
         input_debug.phone_active = phone_active
         raw_input = nil
         emit(INPUT_EVENT, { phone_active = phone_active, manual = manual })
     end
 
-    -- Weapon-out and pause native checks only matter in a vehicle (temporary
-    -- auto / HUD / B/X gate); on foot skip them unless already open to clear.
     local weapon_out = false
-    if in_vehicle or input_debug.weapon_out or not have_telemetry then
+    if (manual_active and in_vehicle) or input_debug.weapon_out or not have_telemetry then
         weapon_out = game_weapon_out()
     end
     if weapon_out ~= input_debug.weapon_out then
@@ -411,7 +426,8 @@ vise.on_tick(function(dt)
         emit(INPUT_EVENT, { weapon_out = weapon_out, manual = manual })
     end
 
-    local check_pause = in_vehicle or input_debug.ui_open or not have_telemetry
+    local check_pause = (manual_active and in_vehicle) or input_debug.ui_open
+        or not have_telemetry
     local ui_open = game_ui_open(phone_active, weapon_out, prompt_blocks, check_pause)
     if ui_open ~= input_debug.ui_open then
         input_debug.ui_open = ui_open
@@ -419,10 +435,10 @@ vise.on_tick(function(dt)
         emit(INPUT_EVENT, { ui_open = ui_open, manual = manual })
     end
 
-    -- The native side also reports VISE-menu/shop screens through ui_blocked;
-    -- ignore B/X for shifts while any of those owns the pad, without feeding it
-    -- back into ui_open (which would keep the gate stuck on).
-    local native_blocked = type(telemetry) == "table" and telemetry.ui_blocked == true
+    -- The native side also reports VISE-menu/shop/list/phone screens through
+    -- ui_blocked; ignore B/X for shifts while any of those owns the pad, without
+    -- feeding it back into ui_open (which would keep the gate stuck on).
+    local native_blocked = have_telemetry and telemetry.ui_blocked == true
     input_debug.native_blocked = native_blocked
     local block_input = ui_open or native_blocked
     if block_input ~= input_debug.block_input then
@@ -433,7 +449,16 @@ vise.on_tick(function(dt)
         end
     end
 
-    local input = read_input(pad, raw_input, block_input)
+    -- Raw B/X values (from the native proxy, past the suppress mask) are only
+    -- polled/emitted while the plugin is actually masking B/X; otherwise the
+    -- normal pad API is authoritative.
+    local masked = have_telemetry and telemetry.masked == true
+    if masked ~= input_debug.masked then
+        input_debug.masked = masked
+        raw_input = nil
+    end
+    local raw_for_input = if masked then raw_input else nil
+    local input = read_input(pad, raw_for_input, block_input)
     local actions = controls:update(clock, input)
 
     local function flash(previous, just)
@@ -483,10 +508,11 @@ vise.on_tick(function(dt)
 
     input_debug.rt = 0.0
     input_debug.lt = 0.0
-    -- Pad triggers are only consumed by the plugin in a vehicle (fallback
-    -- finder and near-stop brake gate). Send changes at once and a 10 Hz
-    -- keepalive instead of a 60 Hz event stream; skip entirely on foot.
-    if (in_vehicle or not have_telemetry) and pad and type(pad.pad_axis) == "function" then
+    -- Pad triggers are only consumed by the plugin while manual in a vehicle
+    -- (fallback finder and near-stop brake gate). Send changes at once and a
+    -- 10 Hz keepalive; skip entirely on foot and in automatic mode.
+    if manual_active and (in_vehicle or not have_telemetry) and pad
+        and type(pad.pad_axis) == "function" then
         local rt = 0.0
         local lt = 0.0
         local ok, value = pcall(pad.pad_axis, "RT")

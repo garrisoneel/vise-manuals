@@ -82,20 +82,25 @@ Only **your** car is touched. Traffic drives as normal.
 While driving manual, B and X are masked from the game through VISE's xinput
 bridge so taps do not trigger the game's own car actions; the mod still reads
 them through the raw-state export, so the B+X mode combo works. In the pause
-menu, phone, map, VISE menus and shop menus (Pay 'n' Spray / auto shop), and
-while holding **LB** or **any D-pad direction** (prompt/wheel options that use
-B/X), they are released and those presses do not shift. With `pad_shift = dpad`
-a quick D-pad tap still shifts; holding past ~0.25 s takes over as a prompt
-hold. If you prefer the D-pad or keyboard, use the `pad_shift` setting below.
+menu, phone (including phones opened directly into a text/app), map, VISE menus,
+shop menus (Pay 'n' Spray / auto shop / mod shop) and the game's list menus
+(service station REFUEL / REPAIR / BACK etc.), and once **LB** or **any D-pad
+direction** has been held for **0.5 s** (prompt/wheel options that use B/X),
+they are released and those presses do not shift; the
+prompt stays active until released for **0.5 s**. Quick taps shorter than 0.5 s
+(including D-pad shift taps with `pad_shift = dpad`) leave B/X and the HUD
+alone. If you prefer the D-pad or keyboard, use the `pad_shift` setting below.
 
 The HUD is a compact GTA VI-inspired dark purple glass card with a pink/lilac
 accent that shows only the selected gear number, and only while driving manual
-in a car. It is hidden in automatic, on foot, with a weapon out, while holding
-**LB** or **any D-pad direction** (whose on-screen button prompts/options sit in
-the same corner) and for **0.5 s after releasing** so the card waits for the
-game's prompt/wheel rows to finish animating out, and whenever the pause menu,
-map, phone/call, VISE menus or shop menus (Pay 'n' Spray / auto shop / mod shop)
-are open — the same gate that releases B/X back to the game.
+in a car. It is hidden in automatic, on foot, with a weapon out, once **LB** or
+**any D-pad direction** has been held for **0.5 s** (whose on-screen button
+prompts/options sit in the same corner), staying hidden until **0.5 s after
+release** so it waits for the game's prompt/wheel rows to finish animating out,
+and whenever the pause menu, map, phone/call (including direct text/app phone
+screens), VISE menus, shop menus (Pay 'n' Spray / auto shop / mod shop) or the
+game's list menu (service station REFUEL / REPAIR / BACK etc.) are open — the
+same gate that releases B/X back to the game.
 
 ## Settings
 
@@ -187,10 +192,13 @@ cmake --build native/build-linux && ctest --test-dir native/build-linux --output
 
 ## Status
 
-- **Version 1.2.0.** One-gear automatic, shop-menu gate, braking-only tunable
-  near-stop roll, weapon-out temporary automatic, LB/D-pad prompt HUD hiding
-  and B/X release, and reduced tick/detour overhead (large FPS improvement in
-  game). In game, the exact player vehicle → gearbox link works and manual gear
+- **Version 1.2.1.** One-gear automatic, shop-menu and game list-menu gates
+  (service stations etc.), direct phone-screen detection for text/app opens,
+  braking-only tunable near-stop roll, weapon-out temporary automatic,
+  LB/D-pad prompt timing (0.5 s hold / 0.5 s release linger) and B/X release,
+  and further reduced tick/detour overhead in auto and on foot (large FPS
+  improvement in game). In game, the exact player vehicle → gearbox link works
+  and manual gear
   holding works through the game's own gearbox update. Automatic, disabled,
   faulted and temporary-auto (phone/call/weapon out) states are a pure
   pass-through, so player and traffic transmissions stay stock. See

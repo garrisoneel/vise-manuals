@@ -66,15 +66,22 @@ Everything else — native calls (`PLAYER_PED_ID`,
 `GET_VEHICLE_PED_IS_USING`, `MISC::_GET_PAUSE_STATE_FLAGS`), the exact link
 resolver/getter (`0x004372D0` / RVA `0x5056860`), logging, telemetry, the event
 bus and the `ui_blocked` gate (`paused || ui_open || phone_active ||
-weapon_out || host.is_menu_open() || shop_menu_open`) — happens in the tick,
-which VISE runs on the script thread. `shop_menu_open` is read only while in a
-vehicle as direct SEH-guarded reads of the game's HUD screen table
-(`image_base + 0x0999ABD8` manager -> `+0x20` sorted 16-byte entries / `+0x28`
-count) looking up `ShopMenu = 0x4CE02008` and matching the game's screen-state
-getter (`vtable+0x28 == image_base + 0x04DF8430`) and state byte/visibility
-rules; it needs no game function call, no per-pointer `VirtualQuery`, and
-tolerates bad/freed pointers via the SEH guard. On foot the tick also skips the
-pause native and shop-menu read entirely (mask/HUD are inactive there).
+phone_screen_open || weapon_out || host.is_menu_open() || shop_menu_open ||
+list_menu_open`) — happens in the tick, which VISE runs on the script thread.
+Only while in a vehicle, direct SEH-guarded reads check:
+- the HUD screen table (`image_base + 0x0999ABD8` manager -> `+0x20` sorted
+  16-byte entries / `+0x28` count) for `ShopMenu = 0x4CE02008` and the phone
+  screens `cellphone = 0xC44A10D7` / `cellphone_camera = 0x85F484DE`, matching
+  getter `vtable+0x28 == image_base + 0x04DF8430` and state byte `2 || 3`;
+- the global UI manager (`image_base + 0x074F8AE8`, list row count `+0x16C` and
+  item pointer `+0x170`) for the game's vertical list menu (service station
+  REFUEL / REPAIR / BACK etc.) so its rows release B/X and hide the HUD.
+
+A `cellphone`/`cellphone_camera` screen sets `phone_screen_open` into the
+temporary-auto path, covering phones opened directly into an app/text prompt
+where VISE's `phone.is_open()` stays false. None of these checks call the game
+and all reads sit under the SEH guard. On foot the tick skips the pause native
+and all screen/list-menu reads entirely (mask/HUD are inactive there).
 
 **Why a hook and not a native.** `VEHICLE::_SET_VEHICLE_MAXIMUM_AND_MINIMUM_GEAR`
 writes a vehicle ECS component, not the clamp the gearbox update reads, and a
@@ -93,14 +100,16 @@ the gearbox.
 
 - `main.luau` polls VISE's input (`vise.input.pad_*`, which sees `vise-mnk`'s
   virtual pad for keyboard players), prefers raw B/X values from the native
-  proxy bridge while masked, turns taps into events, keeps the settings in
-  `vise.storage` and draws the display from telemetry. To keep the event bus
-  light: raw B/X is emitted by the native tick only on state changes (not every
-  tick); throttle/brake are sent only in a vehicle, on trigger changes or a
-  10 Hz keepalive; weapon-out/pause native queries are skipped on foot; the HUD
-  callback returns before querying the viewport when nothing is drawn and
-  caches its font and text measurement; the optional menu bridge polls at 10 Hz
-  instead of every tick.
+  proxy bridge only while telemetry `masked` is true, turns taps into events,
+  keeps the settings in `vise.storage` and draws the display from telemetry.
+  To keep the event bus light: raw B/X is polled/emitted by the native tick
+  only while B/X are masked and only on state changes; throttle/brake are sent
+  only while manual in a vehicle, on trigger changes or a 10 Hz keepalive;
+  weapon-out/pause/phone native queries, prompt D-pad reads and pad-axis reads
+  are skipped in automatic mode and on foot; automatic modes take a minimal
+  native tick; the HUD callback returns before querying the viewport when
+  nothing is drawn and caches its font and text measurement; the optional menu
+  bridge polls at 10 Hz instead of every tick.
 - On a mode change it sends settings; the native side ignores heartbeat repeats,
   resets selection on the real switch, and waits for a snapshot from the target
   car's gearbox before applying manual. Changing cars in manual clears the old
@@ -135,20 +144,22 @@ the gearbox.
   GTA VI-inspired deep-purple glass card with a pink/lilac accent showing only
   the selected gear number. It is hidden in automatic, on foot, for one-gear
   cars (`single_gear`), whenever the shared UI gate is active (`ui_blocked`:
-  pause/map/phone-or-call/weapon-out/VISE menu/shop menu), and while LB or any
-  D-pad direction is held plus 0.5 s after release (cached on the tick as
-  `prompt_held`, so the prompt/wheel rows and options are never covered and the
+  pause/map/phone-or-call/weapon-out/VISE menu/shop menu), and while the LB or
+  any-D-pad prompt is latched: after 0.5 s of hold, then until 0.5 s after
+  release (cached on the tick as `prompt_held`, so the card stays up while the
+  prompt opens, the prompt/wheel rows and options are never covered, and the
   card waits for their close animation); the script also hides it on its own
-  `ui_open` tick state. The input `ui_open` prompt gate itself still releases
-  immediately on button release. A separate input-debug strip is off by default
+  `ui_open` tick state. The input `ui_open` prompt gate follows the same latch,
+  releasing B/X while latched and returning 0.5 s after release. A separate input-debug strip is off by default
   and can be enabled in the menu.
 - B and X are hidden from the game through VISE's `xinput1_4` proxy exports
   while manual driving is armed (`manual_ready`); the mod reads raw B/X through
   `vise_xinput_get_raw_state`. They are released in pause/phone/call/map/VISE
-  menus, shop menus, and while LB or any D-pad direction is held as a prompt
-  gate (`ui_open`; with `pad_shift = dpad`, D-pad directions only gate after
-  0.25 s so quick taps shift), for one-gear cars, and during mode/car/phone
-  transitions; those presses are not turned into shifts. The script treats
+  menus, shop menus, and while the LB or any-D-pad prompt latch is active
+  (`ui_open`: latches after 0.5 s of hold, stays active until 0.5 s after
+  release; quick taps, including `pad_shift = dpad` shift taps, never latch),
+  for one-gear cars, and during mode/car/phone transitions; those presses are
+  not turned into shifts. The script treats
   telemetry `ui_blocked` as an input block too (drops raw edges, calls
   `Controls:cancel`, hides the card) without echoing it back into `ui_open`, so
   shop/VISE-menu/prompt pad input is never consumed as a shift and the gate

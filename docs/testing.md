@@ -173,20 +173,26 @@ Checks, in order of importance:
     the game's own car actions. Open pause, map, phone and the VISE menu: B/X
     work in those menus and release back to the game; closing the menu does not
     cause a shift. The gear card hides while any of those menus/calls is open.
-16. **Shop menus.** Drive manual into a Pay 'n' Spray / auto shop / mod shop and
-    open its menu: the HUD hides, B/X navigate the shop normally (no button
-    capture, no gear shifts, no shift on close), and once the shop menu closes
-    the HUD returns in manual with the same selection.
+16. **Shop and list menus.** Drive manual into a Pay 'n' Spray / auto shop / mod
+    shop and open its menu: the HUD hides, B/X navigate the shop normally (no
+    button capture, no gear shifts, no shift on close), and once the shop menu
+    closes the HUD returns in manual with the same selection. Do the same at a
+    service station (REFUEL / REPAIR / BACK vertical list menu): the HUD hides
+    and B backs out of the list; closing it resumes manual normally. Also check
+    a text/message prompt that opens the phone directly into the text app: the
+    HUD hides, B/X are released and the car runs stock automatic while it is
+    open, then manual resumes in the current gear when the phone closes.
 17. **HUD and D-pad/LB prompts.** Manual in a car shows only the gear number in
     the deep-purple/pink glass card; auto, on foot, one-gear cars and gun-out
-    hide it. Hold LB or **any D-pad direction** in the car: the gear card hides
-    while held and stays hidden for ~0.5 s after release (until the game's
-    prompt/wheel rows finish animating out), then returns. B/X are released to
-    the game while the prompt/options are held (for example a mission option
-    like autotrigger should be selectable with X/B; no gear shift should happen
-    on release); normal B/X driving input returns with the button. With
-    `pad_shift = dpad`, a quick D-pad up/down tap still shifts; holding past
-    ~0.25 s enters the prompt gate. `Input debug` (menu toggle, off by default)
+    hide it. Hold LB or **any D-pad direction** in the car: a quick tap under
+    0.5 s should leave the gear card and B/X alone (D-pad shift taps still
+    shift). Hold past 0.5 s: the card hides and B/X are released to the game
+    (for example a mission option like autotrigger should be selectable with
+    X/B). Release: the card stays hidden and the prompt gate stays active until
+    0.5 s after release (waiting for the game's prompt/wheel rows to finish
+    animating out), then the card returns and B/X driving input resumes; no
+    gear shift should happen from the prompt press/release. Re-pressing during
+    that 0.5 s keeps the prompt active. `Input debug` (menu toggle, off by default)
     shows the diagnostic strip when needed (`CT` should track `RT`).
 18. **FPS sanity check.** Compare standing on foot in auto, manual, and with
     the `vise_manuals` package removed/disabled (still running VISE). On foot in

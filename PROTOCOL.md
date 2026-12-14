@@ -54,18 +54,22 @@ auto-downshift.
 ```
 
 - `ui_open` is sent on change when the script's `game_ui_open()` changes (phone
-  open/call active, weapon out, holding LB or a D-pad prompt direction, or
+  open/call active, weapon out, the LB/D-pad prompt latched, or
   `MISC::_GET_PAUSE_STATE_FLAGS` true). While true, the script ignores shift
   actions and resets raw B/X edges; the native side includes it in the shared
-  `ui_blocked` gate (releasing B/X back to the game, hiding the HUD). With
-  `pad_shift = dpad`, a D-pad direction has to be held ~0.25 s before the prompt
-  gate engages so quick D-pad taps still shift.
+  `ui_blocked` gate (releasing B/X back to the game, hiding the HUD). The LB or
+  any-D-pad prompt latches after a 0.5 s hold and stays latched until released
+  for 0.5 s; quick taps (including D-pad shift taps with `pad_shift = dpad`)
+  never latch.
 - `phone_active` is sent on change when `vise.gameui.phone.is_open()` or
   `phone.call_state().is_on_call` changes. On true the native detour bypasses to
   stock automatic and `ui_blocked` releases B/X/hides the HUD; on false the
   native side disarms `manual_ready` before releasing the phone gate, clears the
   manual selection, and waits for a fresh gearbox snapshot to adopt the car's
-  current gear before resuming manual.
+  current gear before resuming manual. Independently of this event, the native
+  tick checks the `cellphone`/`cellphone_camera` HUD screens; a phone opened
+  directly into an app/text prompt (where `phone.is_open()` can stay false)
+  sets `phone_screen_open` into the same temporary-auto path.
 - `weapon_out` is sent on change when `WEAPON::IS_PED_ARMED(ped, 6)` on
   `PLAYER::PLAYER_PED_ID` changes (any non-melee weapon out; gunfight detector).
   It follows the exact same contract as `phone_active`: bypass clamping to stock
@@ -109,7 +113,9 @@ seconds as a heartbeat.
 ### `vise:manuals.telemetry`
 
 Emitted at **10 Hz**, immediately after a refused shift, and immediately when
-`ui_blocked`, `single_gear` or `in_vehicle` changes.
+`ui_blocked`, `single_gear`, `masked` or `in_vehicle` changes. In automatic mode
+the heartbeat still runs (with a low-rate in-vehicle query at heartbeat time),
+but the per-tick gearbox/screen/raw checks are skipped.
 
 ```json
 {
@@ -123,6 +129,7 @@ Emitted at **10 Hz**, immediately after a refused shift, and immediately when
   "ui_blocked": false,
   "weapon_out": false,
   "single_gear": false,
+  "masked": false,
   "gear": 3,
   "engaged": 2,
   "wanted": 2,
@@ -151,9 +158,10 @@ Emitted at **10 Hz**, immediately after a refused shift, and immediately when
 | `valid` / `readable` | The last published snapshot passed the field checks / was readable |
 | `manual` | Native selector mode (true = manual, false = automatic) |
 | `enabled` / `dry_run` | Current switches |
-| `ui_blocked` | Pause/map/phone-or-call/weapon-out/VISE menu/shop-menu gate: hides the HUD and releases B/X |
+| `ui_blocked` | Pause/map/phone-or-call/direct phone screens/weapon-out/VISE menu/shop-menu/game list-menu gate: hides the HUD and releases B/X |
 | `weapon_out` | Script reports a non-melee weapon out (`IS_PED_ARMED` flags 6): temporary stock automatic, like the phone |
 | `single_gear` | True for a one-forward-gear car: no clamp, HUD hidden, B/X released, skip shifts; treated as automatic |
+| `masked` | True while the plugin is suppressing B/X; the script prefers raw B/X only then (normal pad API otherwise) |
 | `gear` | The driver's selected forward gear (−1 when automatic or none; never the reverse index) |
 | `engaged` / `wanted` | The box's own gears; `engaged != wanted` means a shift is under way |
 | `gears` / `reverse` / `min` / `max` / `first` | Gearbox index fields (from the snapshot; `reverse` is the game's reverse index, not selectable by the mod) |
@@ -184,17 +192,20 @@ pending tap in `Controls:cancel`, and does not echo that back into the
 `ui_open` event; pause/map/phone state still travels through `ui_open` as
 described above.
 
-On foot the native tick skips the pause and shop-menu screen checks (B/X masking
-and the HUD are inactive there) and the script skips the weapon-out/pause native
-queries unless already open or in a vehicle; that keeps the on-foot tick light.
+On foot the native tick skips the pause, shop/list-menu and phone-screen checks
+(B/X masking and the HUD are inactive there) and the script skips the
+weapon-out/pause native queries unless already open or in a vehicle; that keeps
+the on-foot tick light. In a vehicle, an active game list menu (service station
+REFUEL / REPAIR / BACK etc.) or active phone screen sets `ui_blocked` and flushes
+telemetry immediately, just like the HUD ShopMenu screen.
 
 The HUD only reads telemetry; it never calls a native (it runs on the render
 thread). Separately, the Luau HUD callback hides the gear card while LB or any
-D-pad direction is held (cached from `vise.input.pad_is_down` on the tick) and
-for 0.5 s after release so the game's prompt/wheel rows and options finish
-animating out; the same hold also enters the script's `ui_open` prompt gate so
-B/X belong to those options (the input gate releases immediately on button
-release; only the card hide lingers).
+D-pad direction is held for 0.5 s (cached from `vise.input.pad_is_down` on the
+tick), and stays hidden until 0.5 s after release so the game's prompt/wheel
+rows and options finish animating out; the same latch also enters the script's
+`ui_open` prompt gate so B/X belong to those options, and returns with it 0.5 s
+after release.
 
 ### `vise:manuals.raw_input` — on B/X state changes
 
@@ -202,11 +213,12 @@ release; only the card hide lingers).
 {"b_down": false, "b_just": false, "x_down": false, "x_just": false}
 ```
 
-The native tick reads the real pad through VISE's XInput proxy export
+Only while telemetry `masked` is true (the plugin is suppressing B/X), the
+native tick reads the real pad through VISE's XInput proxy export
 `vise_xinput_get_raw_state` (past the proxy's virtual pad and its suppress
-mask), so raw `B` and `X` edges still reach the script while the plugin has
-masked them from the game. It emits this event only on the first poll and when
-`B` or `X` changes (not every tick); the script keeps the last payload, so
-`b_down`/`x_down` stay current without a 60 Hz event stream. The script prefers
-these values over `vise.input.pad_*`; if the proxy exports are unavailable, it
-falls back to the pad API.
+mask), so raw `B` and `X` edges still reach the script while B/X are masked
+from the game. It emits this event only on the first masked poll and when `B`
+or `X` changes (not every tick); the script keeps the last payload while
+`masked` stays true and otherwise reads the normal pad API. No raw poll or
+event happens in automatic mode, on foot, or behind a menu. If the proxy
+exports are unavailable, it falls back to the pad API.

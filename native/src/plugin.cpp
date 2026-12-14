@@ -105,6 +105,17 @@ constexpr std::uint64_t kGetPauseStateFlags = 0x720E1FEEB8C2F549ULL;
 constexpr std::uint64_t kHudScreenTableRva = 0x0999ABD8ULL;
 constexpr std::uint64_t kHudScreenStateGetterRva = 0x04DF8430ULL;
 constexpr std::uint32_t kShopMenuHash = 0x4CE02008u;
+constexpr std::uint32_t kCellphoneHash = 0xC44A10D7u;
+constexpr std::uint32_t kCellphoneCameraHash = 0x85F484DEu;
+
+// Global UI manager (the object behind HUD::_OPEN_LIST_MENU_AT_COORDS and
+// friends). Its list-menu rows live at +0x16c (u32 count) / +0x170 (array of
+// 24-byte entries); count is 0 while the game's vertical list menu (e.g. the
+// service station REFUEL / REPAIR / BACK list) is closed.
+constexpr std::uint64_t kUiManagerRva = 0x074F8AE8ULL;
+constexpr std::size_t kUiListMenuCountOffset = 0x16Cu;
+constexpr std::size_t kUiListMenuItemsOffset = 0x170u;
+constexpr std::uint32_t kUiListMenuMaxItems = 64u;
 
 constexpr int kThrottleStaleTicks = 30; // ~0.5 s at 60 Hz
 constexpr double kTelemetryInterval = 0.1;
@@ -130,6 +141,7 @@ struct Shared {
     std::atomic<bool> dry_run{false};
     std::atomic<bool> ui_open{false};
     std::atomic<bool> phone_active{false};
+    std::atomic<bool> phone_screen_open{false};
     std::atomic<bool> weapon_out{false};
     std::atomic<int> mode{static_cast<int>(vm::Mode::Auto)};
     std::atomic<int> selected{vm::kNoGear};
@@ -174,6 +186,7 @@ struct Shared {
     double since_log = 0.0;
     bool last_in_vehicle = false;
     bool last_ui_blocked = false;
+    bool last_shift_masked = false;
     bool last_stock_auto = false;
     bool last_single_gear = false;
     bool raw_b = false;
@@ -372,12 +385,10 @@ bool hud_screen_open_impl(std::uint32_t hash) noexcept
     if (state_getter != g_image_base + kHudScreenStateGetterRva)
         return false;
 
+    // Match the game's ShopMenu/cellphone helper (0x6E5D0 -> 0x555BDF0): the
+    // component is active when its state byte is 2 (or 3 while closing).
     const std::uint8_t state = read_raw<std::uint8_t>(component + 0x3A);
-    const std::uint16_t reserved = read_raw<std::uint16_t>(component + 0x38);
-    const std::uint32_t visibility = read_raw<std::uint32_t>(component + 0x34);
-    if (state != 2 || reserved != 0)
-        return false;
-    return (visibility & 2u) != 0u || (visibility & 1u) == 0u;
+    return state == 2 || state == 3;
 }
 
 bool hud_screen_open(std::uint32_t hash) noexcept
@@ -390,6 +401,34 @@ bool hud_screen_open(std::uint32_t hash) noexcept
     }
 #else
     (void)hash;
+    return false;
+#endif
+}
+
+// The game's vertical list menu (REFUEL / REPAIR / BACK etc.) is not in the
+// HUD screen table; it is tracked by the global UI manager's list-menu rows.
+bool ui_list_menu_open_impl() noexcept
+{
+    if (g_image_base == 0)
+        return false;
+    const std::uintptr_t manager = read_raw<std::uintptr_t>(g_image_base + kUiManagerRva);
+    if (manager == 0)
+        return false;
+    const std::uint32_t count = read_raw<std::uint32_t>(manager + kUiListMenuCountOffset);
+    if (count == 0 || count > kUiListMenuMaxItems)
+        return false;
+    return read_raw<std::uintptr_t>(manager + kUiListMenuItemsOffset) != 0;
+}
+
+bool ui_list_menu_open() noexcept
+{
+#if defined(_MSC_VER)
+    __try {
+        return ui_list_menu_open_impl();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#else
     return false;
 #endif
 }
@@ -442,6 +481,7 @@ float on_gearbox_update(void *gearbox, float throttle, float idle, float top,
         !shared.enabled.load(std::memory_order_relaxed) ||
         shared.faulted_off.load(std::memory_order_relaxed) ||
         shared.phone_active.load(std::memory_order_relaxed) ||
+        shared.phone_screen_open.load(std::memory_order_relaxed) ||
         shared.weapon_out.load(std::memory_order_relaxed))
         return call_original();
 
@@ -851,7 +891,8 @@ const char *refusal_name(vm::ShiftOutcome outcome) noexcept
 }
 
 void emit_telemetry(const vm::Snapshot &snapshot, bool valid,
-                    vm::ShiftOutcome refusal, bool ui_blocked, bool single_gear) noexcept
+                    vm::ShiftOutcome refusal, bool ui_blocked, bool single_gear,
+                    bool masked) noexcept
 {
     const bool manual = g_shared.mode.load() == static_cast<int>(vm::Mode::Manual);
     const int selected = g_shared.selected.load();
@@ -874,7 +915,7 @@ void emit_telemetry(const vm::Snapshot &snapshot, bool valid,
     std::snprintf(buffer, sizeof buffer,
                   "{\"in_vehicle\":%s,\"identified\":%s,\"valid\":%s,\"readable\":%s,"
                   "\"manual\":%s,\"enabled\":%s,\"dry_run\":%s,\"ui_blocked\":%s,"
-                  "\"weapon_out\":%s,\"single_gear\":%s,\"gear\":%d,"
+                  "\"weapon_out\":%s,\"single_gear\":%s,\"masked\":%s,\"gear\":%d,"
                   "\"engaged\":%d,\"wanted\":%d,\"gears\":%d,\"reverse\":%d,"
                   "\"min\":%d,\"max\":%d,\"first\":%d,\"rpm\":%.0f,"
                   "\"redline\":%.0f,"
@@ -889,6 +930,7 @@ void emit_telemetry(const vm::Snapshot &snapshot, bool valid,
                   ui_blocked ? "true" : "false",
                   g_shared.weapon_out.load() ? "true" : "false",
                   single_gear ? "true" : "false",
+                  masked ? "true" : "false",
                   selected, engaged, wanted, gears,
                   reverse, min_gear, max_gear, first, rpm, redline, ratio,
                   static_cast<double>(g_shared.player_speed),
@@ -904,8 +946,17 @@ void emit_telemetry(const vm::Snapshot &snapshot, bool valid,
 // ---------------------------------------------------------------------------
 // Tick
 // ---------------------------------------------------------------------------
-void emit_raw_shift_input() noexcept
+void emit_raw_shift_input(bool active) noexcept
 {
+    Shared &shared = g_shared;
+    if (!active) {
+        // B/X are not masked, so the script reads the normal pad API. Do not
+        // poll XInput or emit raw events at all (auto, on foot, menus).
+        shared.raw_initialized = false;
+        shared.raw_b = false;
+        shared.raw_x = false;
+        return;
+    }
     if (g_get_raw_state == nullptr || !g_has_events)
         return;
     struct RawState {
@@ -920,7 +971,6 @@ void emit_raw_shift_input() noexcept
     } state{};
     if (g_get_raw_state(0, &state) != 0)
         return;
-    Shared &shared = g_shared;
     const bool b = (state.buttons & 0x2000u) != 0;
     const bool x = (state.buttons & 0x4000u) != 0;
     const bool first = !shared.raw_initialized;
@@ -941,94 +991,47 @@ void emit_raw_shift_input() noexcept
     g_host.emit_event(kRawInputEvent, buffer, VISE_EVENT_EMIT_NONE);
 }
 
+void handle_pending_forget(Shared &shared) noexcept
+{
+    if (!shared.pending_forget.exchange(false, std::memory_order_relaxed))
+        return;
+    shared.candidate.store(0, std::memory_order_relaxed);
+    shared.candidate_seen.store(0, std::memory_order_relaxed);
+    shared.selector.clear_selection();
+    shared.selected.store(vm::kNoGear, std::memory_order_relaxed);
+    shared.manual_ready.store(false, std::memory_order_release);
+    bool expected = false;
+    if (shared.finder_busy.compare_exchange_strong(expected, true,
+                                                   std::memory_order_acquire)) {
+        shared.finder.reset();
+        shared.finder_busy.store(false, std::memory_order_release);
+    } else {
+        shared.pending_forget.store(true, std::memory_order_relaxed);
+    }
+}
+
+void log_fault_change(Shared &shared) noexcept
+{
+    const std::uint32_t faults = shared.faults.load(std::memory_order_relaxed);
+    if (faults == shared.last_faults)
+        return;
+    shared.last_faults = faults;
+    char line[192];
+    std::snprintf(line, sizeof line,
+                  "vise-manuals: gearbox read faulted (%u); %s", faults,
+                  shared.faulted_off.load() ? "the mod is off for this session"
+                                            : "still trying");
+    g_host.log(VISE_LOG_WARN, line);
+}
+
 void VISE_CALL on_tick(void *, double dt_seconds)
 {
     Shared &shared = g_shared;
     const std::uint64_t tick = shared.tick.fetch_add(1u, std::memory_order_relaxed) + 1u;
 
-    // Where the player is, by the game's own word.
-    vise::NativeHandle ped{};
-    bool in_vehicle = false;
-    float speed = 0.0f;
-    if (query_player(ped)) {
-        const bool sitting = query_bool(kIsPedSittingInAnyVehicle, ped);
-        const bool on_foot = query_bool(kIsPedOnFoot, ped);
-        in_vehicle = sitting && !on_foot;
-        if (in_vehicle)
-            speed = query_speed(ped);
-    }
-    shared.in_vehicle.store(in_vehicle);
-    shared.player_speed = speed;
-    if (in_vehicle != shared.last_reported_in_vehicle) {
-        shared.last_reported_in_vehicle = in_vehicle;
-        shared.since_telemetry = kTelemetryInterval; // tell the script at once
-    }
-    update_exact_gearbox(ped, in_vehicle);
-
-    // Pause and shop-menu checks only matter while in a vehicle (B/X masking
-    // and the gear card are off on foot), so skip those calls entirely on foot.
-    const bool paused =
-        in_vehicle && g_host.has_natives() && query_bool0(kGetPauseStateFlags);
-    const bool phone_active = shared.phone_active.load(std::memory_order_relaxed);
-    const bool weapon_out = shared.weapon_out.load(std::memory_order_relaxed);
-    // Temporary stock-auto states: phone/call and weapon out (gunfight). Both
-    // bypass clamping, release B/X and hide the HUD, then resume manual in the
-    // car's current gear when they end.
-    const bool stock_auto = phone_active || weapon_out;
-    const bool shop_menu_open = in_vehicle && hud_screen_open(kShopMenuHash);
-    // One UI-blocking criterion shared by B/X passthrough and the HUD: pause,
-    // map, phone/call, weapon out, VISE overlay menu and shop menus (Pay 'n'
-    // Spray / auto shop / mod shop).
-    const bool ui_blocked =
-        paused || shared.ui_open.load(std::memory_order_relaxed) || stock_auto ||
-        g_host.is_menu_open() || shop_menu_open;
-
-    if (!in_vehicle && shared.last_in_vehicle) {
-        shared.selector.clear_selection();
-        shared.selected.store(vm::kNoGear);
-        shared.candidate.store(0);
-        shared.force_first_gear = false;
-        shared.manual_init_pending = false;
-        shared.stop_tracker.reset();
-        shared.manual_ready.store(false, std::memory_order_release);
-    }
-    shared.last_in_vehicle = in_vehicle;
-
-    // A camera or a menu with the pad held still is not a claim about the car.
-    if (shared.throttle_known.load() &&
-        tick - shared.last_throttle_tick.load(std::memory_order_relaxed) > kThrottleStaleTicks)
-        shared.throttle_known.store(false);
-
-    if (shared.candidate.load(std::memory_order_relaxed) != 0 &&
-        tick - shared.candidate_seen.load(std::memory_order_relaxed) > vm::kStaleTicks)
-        shared.candidate.store(0);
-
-    if (shared.pending_forget.exchange(false, std::memory_order_relaxed)) {
-        shared.candidate.store(0);
-        shared.candidate_seen.store(0);
-        shared.selector.clear_selection();
-        shared.selected.store(vm::kNoGear);
-        shared.manual_ready.store(false, std::memory_order_release);
-        bool expected = false;
-        if (shared.finder_busy.compare_exchange_strong(expected, true,
-                                                       std::memory_order_acquire)) {
-            shared.finder.reset();
-            shared.finder_busy.store(false, std::memory_order_release);
-        } else {
-            shared.pending_forget.store(true, std::memory_order_relaxed);
-        }
-    }
-
-    vm::Snapshot snapshot;
-    std::uint32_t snapshot_seq = 0;
-    const bool valid = read_snapshot(snapshot, &snapshot_seq) && vm::plausible(snapshot);
-    const std::uintptr_t exact_now = shared.exact_gearbox.load(std::memory_order_relaxed);
-    const std::uintptr_t published_now =
-        shared.snapshot_gearbox.load(std::memory_order_relaxed);
-    const bool single_gear =
-        snapshot.readable && vm::has_single_forward_gear(snapshot) &&
-        (exact_now == 0 || published_now == exact_now);
-
+    // Mode switches are processed first so automatic ticks can take a minimal
+    // pass-through path, and the tick a switch to manual arrives runs the full
+    // manual path immediately.
     const int requested_mode = shared.pending_mode.exchange(-1);
     if (requested_mode >= 0) {
         const bool want_manual = requested_mode != 0;
@@ -1050,6 +1053,205 @@ void VISE_CALL on_tick(void *, double dt_seconds)
                                           : "vise-manuals: automatic mode (pass-through)");
         }
     }
+
+    // Automatic mode is a pure pass-through: no player/gearbox resolution, no
+    // pause/shop/list/phone screen checks, no raw XInput poll, no snapshot
+    // read. Only a 10 Hz telemetry heartbeat (with a low-rate in-vehicle query
+    // for the script) and the cheap event/forget handling run here.
+    if (shared.selector.mode() != vm::Mode::Manual) {
+        if (shared.phone_screen_open.load(std::memory_order_relaxed)) {
+            shared.manual_ready.store(false, std::memory_order_release);
+            shared.phone_screen_open.store(false, std::memory_order_release);
+        }
+        shared.mode.store(static_cast<int>(vm::Mode::Auto), std::memory_order_relaxed);
+        shared.selected.store(vm::kNoGear, std::memory_order_relaxed);
+        shared.manual_ready.store(false, std::memory_order_release);
+        shared.stop_tracker.reset();
+        shared.pending_shift.exchange(0, std::memory_order_relaxed);
+        handle_pending_forget(shared);
+        if (shared.last_shift_masked) {
+            shared.last_shift_masked = false;
+            shared.since_telemetry = kTelemetryInterval;
+        }
+        update_input_suppress(false);
+        emit_raw_shift_input(false);
+        shared.since_telemetry += dt_seconds;
+        if (shared.since_telemetry >= kTelemetryInterval) {
+            shared.since_telemetry = 0.0;
+            vise::NativeHandle ped{};
+            bool in_vehicle = false;
+            float speed = 0.0f;
+            if (query_player(ped)) {
+                const bool sitting = query_bool(kIsPedSittingInAnyVehicle, ped);
+                const bool on_foot = query_bool(kIsPedOnFoot, ped);
+                in_vehicle = sitting && !on_foot;
+                if (in_vehicle)
+                    speed = query_speed(ped);
+            }
+            shared.in_vehicle.store(in_vehicle);
+            shared.player_speed = speed;
+            shared.last_reported_in_vehicle = in_vehicle;
+            shared.last_in_vehicle = in_vehicle;
+            vm::Snapshot snapshot;
+            std::uint32_t snapshot_seq = 0;
+            const bool valid = read_snapshot(snapshot, &snapshot_seq) && vm::plausible(snapshot);
+            const bool phone_active = shared.phone_active.load(std::memory_order_relaxed);
+            const bool weapon_out = shared.weapon_out.load(std::memory_order_relaxed);
+            const bool ui_blocked = shared.ui_open.load(std::memory_order_relaxed) ||
+                                    phone_active || weapon_out || g_host.is_menu_open();
+            shared.last_ui_blocked = ui_blocked;
+            shared.last_single_gear = false;
+            shared.last_stock_auto = phone_active || weapon_out;
+            emit_telemetry(snapshot, valid, vm::ShiftOutcome::None, ui_blocked, false, false);
+        }
+        log_fault_change(shared);
+        return;
+    }
+
+    // Where the player is, by the game's own word.
+    vise::NativeHandle ped{};
+    bool in_vehicle = false;
+    float speed = 0.0f;
+    if (query_player(ped)) {
+        const bool sitting = query_bool(kIsPedSittingInAnyVehicle, ped);
+        const bool on_foot = query_bool(kIsPedOnFoot, ped);
+        in_vehicle = sitting && !on_foot;
+        if (in_vehicle)
+            speed = query_speed(ped);
+    }
+    shared.in_vehicle.store(in_vehicle);
+    shared.player_speed = speed;
+    if (in_vehicle != shared.last_reported_in_vehicle) {
+        shared.last_reported_in_vehicle = in_vehicle;
+        shared.since_telemetry = kTelemetryInterval; // tell the script at once
+    }
+    update_exact_gearbox(ped, in_vehicle);
+
+    // Manual on foot: no clamping, B/X masking, HUD card or menu checks apply.
+    // Skip the HUD screen table, pause native, list-menu reads, snapshot read
+    // and raw input poll; keep only player detection, stale-input bookkeeping
+    // and the 10 Hz telemetry heartbeat.
+    if (!in_vehicle) {
+        if (shared.last_in_vehicle) {
+            shared.selector.clear_selection();
+            shared.selected.store(vm::kNoGear, std::memory_order_relaxed);
+            shared.candidate.store(0, std::memory_order_relaxed);
+            shared.force_first_gear = false;
+            shared.manual_init_pending = false;
+            shared.stop_tracker.reset();
+            shared.manual_ready.store(false, std::memory_order_release);
+        }
+        shared.last_in_vehicle = false;
+        if (shared.throttle_known.load(std::memory_order_relaxed) &&
+            tick - shared.last_throttle_tick.load(std::memory_order_relaxed) >
+                kThrottleStaleTicks)
+            shared.throttle_known.store(false, std::memory_order_relaxed);
+        shared.pending_shift.exchange(0, std::memory_order_relaxed);
+        handle_pending_forget(shared);
+        if (shared.phone_screen_open.load(std::memory_order_relaxed)) {
+            shared.manual_ready.store(false, std::memory_order_release);
+            shared.phone_screen_open.store(false, std::memory_order_release);
+        }
+        shared.mode.store(static_cast<int>(vm::Mode::Manual), std::memory_order_relaxed);
+        shared.selected.store(vm::kNoGear, std::memory_order_relaxed);
+        shared.manual_ready.store(false, std::memory_order_release);
+        shared.stop_tracker.reset();
+        if (shared.last_shift_masked) {
+            shared.last_shift_masked = false;
+            shared.since_telemetry = kTelemetryInterval;
+        }
+        update_input_suppress(false);
+        emit_raw_shift_input(false);
+        const bool phone_active = shared.phone_active.load(std::memory_order_relaxed);
+        const bool weapon_out = shared.weapon_out.load(std::memory_order_relaxed);
+        const bool ui_blocked = shared.ui_open.load(std::memory_order_relaxed) ||
+                                phone_active || weapon_out || g_host.is_menu_open();
+        shared.last_stock_auto = phone_active || weapon_out;
+        if (ui_blocked != shared.last_ui_blocked) {
+            shared.last_ui_blocked = ui_blocked;
+            shared.since_telemetry = kTelemetryInterval;
+        }
+        if (shared.last_single_gear) {
+            shared.last_single_gear = false;
+            shared.since_telemetry = kTelemetryInterval;
+        }
+        shared.since_telemetry += dt_seconds;
+        if (shared.since_telemetry >= kTelemetryInterval) {
+            shared.since_telemetry = 0.0;
+            vm::Snapshot snapshot;
+            std::uint32_t snapshot_seq = 0;
+            const bool valid = read_snapshot(snapshot, &snapshot_seq) && vm::plausible(snapshot);
+            emit_telemetry(snapshot, valid, shared.refusal, ui_blocked, false, false);
+        }
+        log_fault_change(shared);
+        return;
+    }
+
+    // In vehicle manual path. Pause and menu checks only run here.
+    const bool paused =
+        g_host.has_natives() && query_bool0(kGetPauseStateFlags);
+
+    // The phone can also open directly into an app (e.g. a text prompt) without
+    // registering VISE's phone-home object, so watch the cellphone HUD screen as
+    // well. Disarm manual_ready before clearing on the way out so the detour
+    // never clamps between the two stores.
+    const bool phone_screen_open =
+        in_vehicle && (hud_screen_open(kCellphoneHash) ||
+                       hud_screen_open(kCellphoneCameraHash));
+    if (phone_screen_open != shared.phone_screen_open.load(std::memory_order_relaxed)) {
+        if (!phone_screen_open)
+            shared.manual_ready.store(false, std::memory_order_release);
+        shared.phone_screen_open.store(phone_screen_open, std::memory_order_release);
+        shared.manual_ready.store(false, std::memory_order_release);
+    }
+
+    const bool phone_active = shared.phone_active.load(std::memory_order_relaxed);
+    const bool weapon_out = shared.weapon_out.load(std::memory_order_relaxed);
+    // Temporary stock-auto states: phone/call (including direct phone screens),
+    // weapon out (gunfight). Both bypass clamping, release B/X and hide the HUD,
+    // then resume manual in the car's current gear when they end.
+    const bool stock_auto = phone_active || phone_screen_open || weapon_out;
+    const bool shop_menu_open = in_vehicle && hud_screen_open(kShopMenuHash);
+    const bool list_menu_open = in_vehicle && ui_list_menu_open();
+    // One UI-blocking criterion shared by B/X passthrough and the HUD: pause,
+    // map, phone/call/direct phone screens, weapon out, VISE overlay menu, shop
+    // menus (Pay 'n' Spray / auto shop / mod shop) and the game's list menu
+    // (service station REFUEL / REPAIR / BACK etc.).
+    const bool ui_blocked =
+        paused || shared.ui_open.load(std::memory_order_relaxed) || stock_auto ||
+        g_host.is_menu_open() || shop_menu_open || list_menu_open;
+
+    if (!in_vehicle && shared.last_in_vehicle) {
+        shared.selector.clear_selection();
+        shared.selected.store(vm::kNoGear);
+        shared.candidate.store(0);
+        shared.force_first_gear = false;
+        shared.manual_init_pending = false;
+        shared.stop_tracker.reset();
+        shared.manual_ready.store(false, std::memory_order_release);
+    }
+    shared.last_in_vehicle = in_vehicle;
+
+    // A camera or a menu with the pad held still is not a claim about the car.
+    if (shared.throttle_known.load() &&
+        tick - shared.last_throttle_tick.load(std::memory_order_relaxed) > kThrottleStaleTicks)
+        shared.throttle_known.store(false);
+
+    if (shared.candidate.load(std::memory_order_relaxed) != 0 &&
+        tick - shared.candidate_seen.load(std::memory_order_relaxed) > vm::kStaleTicks)
+        shared.candidate.store(0);
+
+    handle_pending_forget(shared);
+
+    vm::Snapshot snapshot;
+    std::uint32_t snapshot_seq = 0;
+    const bool valid = read_snapshot(snapshot, &snapshot_seq) && vm::plausible(snapshot);
+    const std::uintptr_t exact_now = shared.exact_gearbox.load(std::memory_order_relaxed);
+    const std::uintptr_t published_now =
+        shared.snapshot_gearbox.load(std::memory_order_relaxed);
+    const bool single_gear =
+        snapshot.readable && vm::has_single_forward_gear(snapshot) &&
+        (exact_now == 0 || published_now == exact_now);
 
     // A new car always starts from the lowest forward gear in manual, never
     // from whatever gear the previous car (or the new car's automatic box)
@@ -1159,7 +1361,11 @@ void VISE_CALL on_tick(void *, double dt_seconds)
         !shared.faulted_off.load(std::memory_order_relaxed) && !ui_blocked &&
         g_has_events;
     update_input_suppress(suppress_shift_buttons);
-    emit_raw_shift_input();
+    emit_raw_shift_input(suppress_shift_buttons);
+    if (suppress_shift_buttons != shared.last_shift_masked) {
+        shared.last_shift_masked = suppress_shift_buttons;
+        shared.since_telemetry = kTelemetryInterval;
+    }
 
     if (outcome != vm::ShiftOutcome::None && outcome != vm::ShiftOutcome::Ok) {
         shared.refusal = outcome;
@@ -1183,19 +1389,11 @@ void VISE_CALL on_tick(void *, double dt_seconds)
     shared.since_telemetry += dt_seconds;
     if (shared.since_telemetry >= kTelemetryInterval) {
         shared.since_telemetry = 0.0;
-        emit_telemetry(snapshot, valid, shared.refusal, ui_blocked, single_gear);
+        emit_telemetry(snapshot, valid, shared.refusal, ui_blocked, single_gear,
+                       suppress_shift_buttons);
     }
 
-    const std::uint32_t faults = shared.faults.load(std::memory_order_relaxed);
-    if (faults != shared.last_faults) {
-        shared.last_faults = faults;
-        char line[192];
-        std::snprintf(line, sizeof line,
-                      "vise-manuals: gearbox read faulted (%u); %s", faults,
-                      shared.faulted_off.load() ? "the mod is off for this session"
-                                                : "still trying");
-        g_host.log(VISE_LOG_WARN, line);
-    }
+    log_fault_change(shared);
 
     if (g_logging) {
         shared.since_log += dt_seconds;
