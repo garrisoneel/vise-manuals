@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Emit VISE release trees and zips for VISE Manuals.
+
+One source tree, two shapes:
+
+  package  packages/vise_manuals/…          for a VISE with `packages` support
+  flat     bin/scripts/…, bin/plugins/…     for any VISE 0.5.x
+
+The flat tree is derived from the same files; `require("@/x")` becomes
+`require("vise_manuals/x")` and the modules move under `scripts/lib/`.
+
+Package support is decided only from a runner's `vise-bundle.json` `features`
+containing "packages" — never from a version string.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import sys
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PACKAGES_DIR = ROOT / "packages"
+
+REQUIRE_AT = re.compile(r"""require\s*\(\s*(["'])@/([^"']+)\1\s*\)""")
+LEFTOVER_AT = re.compile(r"""(["'])@/""")
+NATIVE_SUFFIXES = (".asi", ".so")
+
+
+def fail(message: str) -> None:
+    print(f"build-release: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def read_manifest(package_dir: Path) -> dict:
+    path = package_dir / "vise.mod.json"
+    if not path.is_file():
+        fail(f"missing manifest: {path}")
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        fail(f"cannot read {path}: {exc}")
+
+    for key in ("schema", "id", "entry"):
+        if not isinstance(manifest.get(key), str) or not manifest[key]:
+            fail(f"manifest field {key!r} is required")
+    if manifest["schema"] != "vise.mod.v1":
+        fail(f"unsupported manifest schema: {manifest['schema']}")
+    if manifest["id"] != package_dir.name:
+        fail(f"manifest id {manifest['id']!r} does not match folder {package_dir.name!r}")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", manifest["id"]):
+        fail(f"invalid package id: {manifest['id']!r}")
+    return manifest
+
+
+def rewrite_requires(text: str, mod_id: str) -> str:
+    text = REQUIRE_AT.sub(lambda m: f'require("{mod_id}/{m.group(2)}")', text)
+    if LEFTOVER_AT.search(text):
+        fail(f"a '@/' path survived the flat rewrite in a {mod_id} module")
+    return text
+
+
+def copy_file_rewritten(source: Path, target: Path, mod_id: str) -> None:
+    text = source.read_text(encoding="utf-8")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(rewrite_requires(text, mod_id), encoding="utf-8", newline="\n")
+
+
+def build_package_tree(package_dir: Path, out: Path, require_native: bool) -> Path:
+    target = out / "packages" / package_dir.name
+    if target.exists():
+        shutil.rmtree(target)
+    shutil.copytree(package_dir, target)
+
+    natives = [p for p in target.rglob("*") if p.suffix in NATIVE_SUFFIXES]
+    if require_native and not natives:
+        fail(
+            "no built .asi in the package; build the plugin first "
+            "(cmake --build native/build) or pass --allow-missing-native"
+        )
+    return target
+
+
+def build_flat_tree(package_dir: Path, manifest: dict, out: Path, require_native: bool) -> Path:
+    mod_id = manifest["id"]
+    entry = manifest["entry"].replace("\\", "/")
+    bin_dir = out / "bin"
+    scripts = bin_dir / "scripts"
+    lib_out = scripts / "lib" / mod_id
+    plugins_out = bin_dir / "plugins"
+
+    if bin_dir.exists():
+        shutil.rmtree(bin_dir)
+
+    copy_file_rewritten(package_dir / entry, scripts / f"{mod_id}.luau", mod_id)
+
+    # Every other .luau under scripts/ is a module for the entry.
+    scripts_src = package_dir / "scripts"
+    entry_src = (package_dir / entry).resolve()
+    for path in sorted(scripts_src.rglob("*.luau")):
+        if path.resolve() == entry_src:
+            continue
+        relative = path.relative_to(scripts_src).with_suffix("")
+        # modules keep their path below the package folder: lib/x -> <id>/lib? VISE's
+        # bare require resolves scripts/lib/<name>, so ship under lib/<id>/<name>.
+        name_parts = relative.parts
+        if name_parts and name_parts[0] == "lib":
+            name_parts = name_parts[1:]
+        target = lib_out.joinpath(*name_parts).with_suffix(".luau")
+        copy_file_rewritten(path, target, mod_id)
+
+    # Bare requires are "<id>/<module>": VISE looks them up in scripts/lib, so the
+    # modules above landed at scripts/lib/<id>/<module>.luau.
+    natives = [p for p in package_dir.rglob("*") if p.suffix in NATIVE_SUFFIXES]
+    if require_native and not natives:
+        fail("no built .asi to ship in the flat layout; build the plugin first")
+    for native in natives:
+        plugins_out.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(native, plugins_out / native.name)
+
+    return bin_dir
+
+
+def zip_tree(source: Path, destination: Path) -> None:
+    if destination.exists():
+        destination.unlink()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path in sorted(source.rglob("*")):
+            if path.is_dir():
+                continue
+            archive.write(path, path.relative_to(source).as_posix())
+    with zipfile.ZipFile(destination) as archive:
+        names = archive.namelist()
+    if not names:
+        fail(f"{destination} is empty")
+    print(f"  {destination.name}: {len(names)} entries")
+
+
+def bundle_features(path: Path) -> set[str]:
+    manifest = path / "vise-bundle.json" if path.is_dir() else path
+    if not manifest.is_file():
+        fail(f"bundle manifest not found: {manifest}")
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        fail(f"cannot read {manifest}: {exc}")
+    features = data.get("features")
+    if features is None:
+        return set()
+    if not isinstance(features, list):
+        fail(f"{manifest}: features must be a list")
+    return {str(item) for item in features}
+
+
+def install(package_dir: Path, manifest: dict, runner: Path) -> None:
+    features = bundle_features(runner)
+    mod_id = manifest["id"]
+    if "packages" in features:
+        target = runner / "packages" / mod_id
+        if target.exists():
+            shutil.rmtree(target)
+        shutil.copytree(package_dir, target)
+        print(f"installed the package layout into {target}")
+        return
+
+    # Flat: scripts/<id>.luau, scripts/lib/<id>/…, plugins/<native>
+    flat_root = runner
+    entry = manifest["entry"].replace("\\", "/")
+    copy_file_rewritten(package_dir / entry, flat_root / "scripts" / f"{mod_id}.luau", mod_id)
+    scripts_src = package_dir / "scripts"
+    entry_src = (package_dir / entry).resolve()
+    for path in sorted(scripts_src.rglob("*.luau")):
+        if path.resolve() == entry_src:
+            continue
+        relative = path.relative_to(scripts_src).with_suffix("")
+        parts = relative.parts
+        if parts and parts[0] == "lib":
+            parts = parts[1:]
+        target = (flat_root / "scripts" / "lib" / mod_id).joinpath(*parts).with_suffix(".luau")
+        copy_file_rewritten(path, target, mod_id)
+    for native in package_dir.rglob("*"):
+        if native.suffix in NATIVE_SUFFIXES:
+            (flat_root / "plugins").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(native, flat_root / "plugins" / native.name)
+    print(f"installed the flat layout into {flat_root / 'scripts'} and {flat_root / 'plugins'}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", default=str(ROOT / "dist"), help="output folder (default: dist)")
+    parser.add_argument("--package", default="vise_manuals", help="package folder under packages/")
+    parser.add_argument("--install", metavar="RUNNER", help="install into a runner (package or flat)")
+    parser.add_argument(
+        "--allow-missing-native",
+        action="store_true",
+        help="produce trees without the .asi (source-only checks)",
+    )
+    parser.add_argument("--no-zip", action="store_true", help="trees only")
+    args = parser.parse_args()
+
+    package_dir = PACKAGES_DIR / args.package
+    manifest = read_manifest(package_dir)
+    require_native = not args.allow_missing_native
+    version = manifest.get("version", "0.0.0")
+
+    if args.install:
+        install(package_dir, manifest, Path(args.install))
+        return 0
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+
+    package_root = out / "package"
+    flat_root = out / "flat"
+    if package_root.exists():
+        shutil.rmtree(package_root)
+    if flat_root.exists():
+        shutil.rmtree(flat_root)
+
+    build_package_tree(package_dir, package_root, require_native)
+    build_flat_tree(package_dir, manifest, flat_root, require_native)
+
+    print(f"built {manifest['id']} {version}")
+    print(f"  package: {package_root / 'packages' / manifest['id']}")
+    print(f"  flat:    {flat_root / 'bin'}")
+
+    if not args.no_zip:
+        zip_tree(package_root, out / f"{manifest['id']}-{version}-package.zip")
+        zip_tree(flat_root, out / f"{manifest['id']}-{version}-flat.zip")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

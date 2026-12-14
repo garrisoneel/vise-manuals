@@ -1,0 +1,5 @@
+native/build*/
+packages/vise_manuals/plugins/*.asi
+packages/vise_manuals/plugins/*.so
+dist/
+*.zip
