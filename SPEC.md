@@ -375,33 +375,47 @@ the menu.
 ## 2.0 full gauge (HUD style `full`)
 
 The Luau `hud.luau` draws everything with `vise.ui` primitives on the render
-thread (`Hud.draw_cluster`), using `Roboto-Medium.ttf` and no natives:
+thread (`Hud.draw_cluster`), using `Roboto-Medium.ttf` and no natives, in a
+muted GTA VI-leaning palette (sage green, sand, soft coral, warm whites):
 
 - Round tachometer: open ring arc from 135° sweeping 270° clockwise; scale built
   from `telemetry.redline` (`Hud.rpm_scale`: one numbered step per 1000 rpm up
   to one thousand past the redline, every 2000 rpm numbered above 9000; redline
   band from `red/1000` of the sweep to the end), minor ticks (5 per step),
-  thousand-rpm labels, thin white needle at `rpm / top`.
-- Centre gear disc: radius 0.2R ring and gear text in green, red when
-  `refused`; manual shows the driver's selected gear (`telemetry.gear`),
-  automatic shows the engaged gear (`telemetry.engaged` / `reverse`) when the
-  snapshot is readable.
-- Manual indicator light: `MAN` in orange when `telemetry.manual` is true,
-  `AUTO` dim otherwise. The compact card's pink shift light is repeated as a
-  small pill under the indicator using the same `near_redline` /
-  `redline_flash` / `shift_light_on` / `in_top_gear` rules (dim, steady 500 rpm
-  before redline, 2.5 Hz flash within 100 rpm, steady in top gear; refused
-  downshift turns it red).
-- Digital MPH: `speed` (m/s) × 2.23693629, rounded to an integer, formatted as
-  three digits (`Hud.speed_text`) with leading zeros dimmed; `MPH` units beside
-  the gear disc.
+  thousand-rpm labels (centred using one cached digit-slot width, so the first
+  frame never draws from an unmeasured font), thin needle at `rpm / top`.
+- Centre gear disc: radius 0.2R ring and gear text in muted sage green, soft
+  coral when `refused`; manual shows the driver's selected gear
+  (`telemetry.gear`), automatic shows the engaged gear (`telemetry.engaged` /
+  `reverse`) when the snapshot is readable.
+- Mode label: exactly one label, at a fixed slot left of the gear disc:
+  `MANUAL` in muted sand when `telemetry.manual` is true, `AUTO` dim otherwise;
+  `MPH` occupies the mirrored slot on the right. Centring uses measured widths
+  of the two static strings so the label stays in the same place in both modes.
+  There is no shift light (removed in 2.0; the tachometer shows the revs).
+- Digital MPH: `speed` (m/s) × 2.23693629, rounded to an integer
+  (`Hud.speed_mph` / `Hud.speed_text`) and drawn in fixed tabular digit slots
+  (three slots below 1000 mph, centred on the dial; four at 1000+). Each slot's
+  x comes from the cached width of `"0"`, never from measuring the changing
+  number, so digits never move between 00, 0-9, 10-99 and 100+ mph; a leading
+  zero dims only its own slot.
 - Fuel and engine condition: curved bars round the dial's left side (fuel inner,
-  red→amber→green grad along the track; engine outer, solid green/amber/red by
-  level) plus `FUEL <n>%` and `ENGINE <n>%` readouts under the dial; nil shows
-  `--`. Values come from the plugin's telemetry fields `fuel` and
-  `engine_health` (normalized 0..1; -1 unknown).
+  muted coral→sand→sage gradient along the track; engine outer, solid
+  sage/sand/coral by level) plus semitransparent rounded **FUEL** and
+  **ENGINE** chips under the dial with the percentage values right-aligned in
+  fixed value areas (three digit slots plus `%`, so chip widths never change
+  and the chips never overlap); nil shows `--`. Values come from the plugin's
+  telemetry fields `fuel` and `engine_health` (normalized 0..1; -1 unknown).
 - Geometry scales with `viewport_h / 1080` (clamped 0.5..2.0) and is anchored
   to `hud_corner` with the same 32-unit margin as the compact card.
+- Performance: font handles, static string measurements, the digit-slot width,
+  chip metrics, layout, scale and precomputed dial/bar point geometry are
+  cached per `vise.ui` table / layout / redline. `measure_text` returning 0,0
+  (fonts are built after the first HUD callback) is never cached; the first
+  frame waits without painting text instead. Steady-state frames make no
+  `measure_text`/`load_font` calls, no per-frame table/string allocation for
+  static labels and no trig for the dial/track; ring/redline/bar segment counts
+  are fixed at 28/6/12.
 
 Data sources in the native plugin (tick thread only): the tachometer/redline and
 automatic gear come from the existing gearbox snapshot (`rpm`, `redline`,
@@ -411,16 +425,22 @@ from `VEHICLE::_GET_VEHICLE_PETROL_CAPACITY_AND_LEVEL` (hash
 `level / capacity` clamped 0..1); engine condition from
 `VEHICLE::GET_VEHICLE_ENGINE_HEALTH` (hash `0xBC4DDF7E6F240053`, normalized
 0..1 in GTA VI, clamped). Fuel and engine health sample at 4 Hz while
-`hud_style = "full"` and in a vehicle. Telemetry emits every tick in a vehicle
-when `hud_style = "full"` (10 Hz heartbeat otherwise) so the needle and MPH
-move smoothly.
+`hud_style = "full"` and in a vehicle. Telemetry emits at ~30 Hz
+(`kFullTelemetryInterval = 0.033`) in a vehicle when `hud_style = "full"` and
+10 Hz otherwise. In automatic with the full gauge, the exact-link refresh is
+4 Hz (`kAutoLinkCheckInterval = 0.25`, immediate on entering/leaving), the
+heavier UI screen/pause reads are 10 Hz (`kAutoUiCheckInterval = 0.1`; cheap
+flags such as `ui_open`/phone/weapon/VISE menu still every tick), and the
+script's automatic-mode phone/weapon/pause native queries are 10 Hz while the
+pad prompt latch still polls every tick. Manual mode and the indicator/off
+styles keep the existing paths.
 
 Visibility: the full gauge is visible for any `in_vehicle == true` telemetry
 (manual, automatic, one-gear cars) and hidden when `ui_blocked` is true, on
 foot, and through the script's `ui_open` / prompt-latch gate. In automatic with
 the full gauge on, the script runs the same prompt/phone/weapon/pause checks in
-a vehicle as manual, and the plugin tick runs the pause, phone-screen, shop/list
-menu, VISE-menu and `ui_open`/`weapon_out` checks to populate `ui_blocked`, so
-the gauge hides behind the same menus/calls/prompts as the compact card. The
-indicator and off styles leave the 1.2/1.3 minimal automatic path and 10 Hz
-telemetry untouched.
+a vehicle as manual (throttled as above), and the plugin tick runs the pause,
+phone-screen, shop/list menu, VISE-menu and `ui_open`/`weapon_out` checks to
+populate `ui_blocked`, so the gauge hides behind the same menus/calls/prompts as
+the compact card. The indicator and off styles leave the 1.2/1.3 minimal
+automatic path and 10 Hz telemetry untouched.

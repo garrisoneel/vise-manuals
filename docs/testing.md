@@ -13,7 +13,7 @@ cd tests/luau && luau run_all.luau
 # or: ./tools/check-luau.sh
 # Without the CLI, the suites can also be loaded through VISE's
 # `vise-offline-demo.exe --watch <dir>` (copies of the suites under lib/,
-# requiring the pure modules by name); current result: 59 passed, 0 failed.
+# requiring the pure modules by name); current result: 62 passed, 0 failed.
 ```
 
 ```powershell
@@ -192,25 +192,31 @@ Checks, in order of importance:
     **HUD: ...** action cycles `Full gauge -> Gear indicator -> Off` (saved and
     applied immediately). `Full gauge` (default): round dial in a corner; the
     other three corners can be tried by editing `hud_corner` in saved settings.
-    `Gear indicator`: the 1.3.0 deep-purple/pink compact card with only the
-    selected gear number, shown only in manual in a car. `Off`: no HUD at all.
-    Old saved settings with `hud: false` start on `Off`.
+    `Gear indicator`: the pre-2.0 deep-purple/pink compact card with a steady
+    accent and only the selected gear number, shown only in manual in a car.
+    `Off`: no HUD at all. Old saved settings with `hud: false` start on `Off`.
 18. **Full gauge checklist.** In a car (manual and automatic):
-    - Dial: numbered ticks 0..N in thousands, minor ticks, red band near the top
-      end matching the redline; needle follows revs smoothly (live every tick in
-      a vehicle). Centre disc shows the selected gear (manual) or engaged gear
-      including R (automatic); **MAN** lights orange in manual, **AUTO** is dim
-      in automatic; `MPH` on the right; pink shift pill under the indicator.
-    - Digital MPH sits inside the lower dial as three digits with dim leading
-      zeros and tracks the car's speed (compare with the stock speedo).
-    - **FUEL nn%** text under the dial and the inner curved bar on the left
-      show the car's fuel level; **ENGINE nn%** and the outer bar show engine
-      condition (100% fresh; damage the engine or use a damaged car to see it
-      drop and change green → amber → red). `--` appears if a sensor is
-      unavailable. Values update about 4 times a second.
-    - Shift light: dim normally, steady pink from 500 rpm before redline, flash
-      within 100 rpm of redline (in top gear steady, not flashing). An upshift
-      request at the top gear turns the centre ring/pill red briefly.
+    - Dial: muted GTA VI-leaning palette (restrained sage gear ring, warm sand
+      fuel/MANUAL, soft coral redline/refusal, warm whites), numbered ticks
+      0..N in thousands (centred, including 1), minor ticks, redline band near
+      the top end, needle follows revs smoothly (~30 Hz updates). Centre disc
+      shows the selected gear (manual) or engaged gear including R (automatic).
+      **MANUAL** (lit sand) or **AUTO** (dim) appears in exactly one place, left
+      of the gear disc; `MPH` on the right. There is no shift light / pink pill.
+    - Digital MPH sits inside the lower dial in three fixed digit slots: at
+      0 mph two dim zeros and a bright 0; at 1–9 mph one dim zero and two bright
+      digits; at 10–99 one dim zero and two bright; at 100+ all bright. Digits
+      stay in the same columns the whole time (no horizontal shifting, no
+      ghosted zero behind the tens digit).
+    - **FUEL** and **ENGINE** appear in separate semitransparent rounded chips
+      under the dial with dark pill backgrounds, never overlapping and never
+      changing width; the percentages are right-aligned and update about 4
+      times a second. The inner curved bar is fuel (muted coral→sand→sage) and
+      the outer bar is engine condition (sage healthy, sand worn, coral low);
+      damage a car to see engine % drop. `--` appears if a sensor is
+      unavailable.
+    - A refused downshift turns the centre ring/coral briefly; revving to the
+      redline changes no accent/pill because the shift light is gone.
     - Gauge hides on foot, behind pause/map/phone/call/direct phone screens,
       VISE menu, shop menus and the service-station REFUEL / REPAIR / BACK list,
       with a gun out, and in automatic when LB or any D-pad direction is held
@@ -220,31 +226,29 @@ Checks, in order of importance:
 19. **HUD and D-pad/LB prompts (compact indicator).** With `hud_style =
     indicator`, manual in a car shows only the gear number in the
     deep-purple/pink glass card; auto, on foot, one-gear cars and gun-out hide
-    it. Hold LB or **any D-pad direction** in the car: a quick tap under 0.5 s
-    should leave the card and B/X alone (D-pad shift taps still shift). Hold
-    past 0.5 s: the card hides and B/X are released to the game (for example a
-    mission option like autotrigger should be selectable with X/B). Release:
-    the card stays hidden and the prompt gate stays active until 0.5 s after
-    release (waiting for the game's prompt/wheel rows to finish animating out),
-    then the card returns and B/X driving input resumes; no gear shift should
-    happen from the prompt press/release. Re-pressing during that 0.5 s keeps
-    the prompt active. The accent light should be dim normally, steady pink
-    from 500 rpm before redline, and flash right at redline (100 rpm before); in
-    top gear it should stay steady instead of flashing, and the card border
-    should not flash. Absolute RPM margins are deliberate — the same percentage
-    would fire much too early on high-revving cars.
+    it. The pink accent is steady (no shift light) and the accent, border and
+    gear number turn soft coral-red when a downshift is refused. Hold LB or
+    **any D-pad direction** in the car: a quick tap under 0.5 s should leave
+    the card and B/X alone (D-pad shift taps still shift). Hold past 0.5 s: the
+    card hides and B/X are released to the game (for example a mission option
+    like autotrigger should be selectable with X/B). Release: the card stays
+    hidden and the prompt gate stays active until 0.5 s after release (waiting
+    for the game's prompt/wheel rows to finish animating out), then the card
+    returns and B/X driving input resumes; no gear shift should happen from the
+    prompt press/release. Re-pressing during that 0.5 s keeps the prompt active.
 20. **Input debug.** `Input debug` (menu toggle, off by default) shows the
     diagnostic strip when needed (`CT` should track `RT`) and includes
-    `RPM xxxx / yyyy (zz%) SHIFT=N/ON/FLASH`.
+    `RPM xxxx / yyyy (zz%)`.
 21. **FPS sanity check.** Compare standing on foot in auto, manual, and with
     the `vise_manuals` package removed/disabled (still running VISE). On foot in
     manual the detour now returns every traffic gearbox before reading memory
     and the tick skips pause/shop/weapon/pad-axis work, so this package should
     cost near zero there. With `hud_style = indicator` or `off`, automatic
     in a car also keeps the minimal heartbeat tick; with `full` it runs the
-    per-tick gauge work in a vehicle (expected cost of a live speedometer). If
-    FPS stays low with the package disabled, the cost is VISE itself or another
-    mod.
+    full-gauge in-vehicle work (30 Hz telemetry, 4 Hz link/sensors, 10 Hz
+    auto UI checks, cached HUD drawing); compare FPS against the previous 2.0
+    build and against `indicator` to see the remaining cost. If FPS stays low
+    with the package disabled, the cost is VISE itself or another mod.
 
 ### 3. Leaving the car
 

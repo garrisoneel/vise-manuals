@@ -6,18 +6,38 @@
   Luau drawing in `hud.luau` (`Hud.draw_cluster`) with the round dial look of
   Villain-GH/victory-mods' speedometer reference: open arc ring with a redline
   band derived from the live redline, numbered thousand-RPM ticks with minor
-  ticks, a tapered needle, a centre gear disc (green, red when a downshift is
-  refused), a **MAN** manual indicator light (lit orange in manual, dim
-  **AUTO** in automatic), the shift light as a pink pill using the same
-  near-redline / flash / top-gear logic as the compact card, a large digital
-  three-digit MPH readout with dimmed leading zeros superimposed on the dial,
-  and curved **FUEL** and **ENGINE** condition bars with percentage readouts
-  on the left / below the dial. The gauge is anchored to `hud_corner`, scales
+  ticks, a thin needle, a centre gear disc (muted sage green, soft coral when a
+  downshift is refused), one **MANUAL** (lit sand) / **AUTO** (dim) mode label
+  at a fixed slot left of the gear, **MPH** on the right, a large digital
+  three-digit MPH readout in fixed digit slots with dimmed leading zeros
+  superimposed on the dial, and curved **FUEL** and **ENGINE** condition bars
+  in a muted GTA VI-leaning palette with semitransparent rounded **FUEL** /
+  **ENGINE** background chips under the dial (fixed widths, so values never
+  overlap or move the chips). The gauge is anchored to `hud_corner`, scales
   with viewport height, and is visible in any vehicle (manual or automatic,
   including one-gear cars). Unknown fuel/engine values show `--`.
+- **Shift light removed.** The 1.3.0 near-redline accent behavior and the full
+  gauge's pink shift pill are gone; the tachometer's needle and redline band
+  show the revs directly. The compact indicator card keeps a steady muted
+  pink-lilac accent (no flashing/dimming) and still turns coral-red on a
+  refused downshift; the input-debug sixth line is now `RPM x / y (zz%)`.
+- **HUD feedback fixes and performance work.** Fixed the first-frame
+  `measure_text` zero-cache bug (fonts are built after the HUD callback, so
+  zero widths were cached forever and wider cache clears caused measure bursts),
+  added fixed digit-slot MPH rendering, non-overlapping fixed-width chip
+  layout, one fixed MANUAL/AUTO slot, and cached dial geometry/metrics/static
+  strings (no per-frame `measure_text`, `load_font`, trig, or per-frame table
+  allocation in steady state). Reduced per-frame draw calls (about 222 → 151
+  in the Lua-level benchmark; line calls about 195 → 117) by trimming arc/bar
+  segments and removing the shift pill. Full-gauge telemetry now emits at
+  ~30 Hz in a vehicle instead of every tick, fuel/engine health stays 4 Hz, and
+  automatic full-gauge link/UI checks are throttled (4 Hz link, 10 Hz UI
+  screens; the script's automatic-mode phone/weapon/pause native queries are
+  10 Hz) while manual mode and indicator/off keep the existing paths.
 - **HUD style setting replaces the `hud` toggle.** `hud_style` is `full`,
-  `indicator` (the 1.3.0 compact gear card, manual-only, unchanged) or `off`;
-  the VISE menu action **HUD: ...** cycles `Full gauge -> Gear indicator -> Off`.
+  `indicator` (the compact gear card, manual-only, steady accent without the
+  shift light) or `off`; the VISE menu action **HUD: ...** cycles
+  `Full gauge -> Gear indicator -> Off`.
   Saved settings from version < 3 migrate: old `hud: false` becomes
   `"off"`; `hud: true`/missing follows the new `"full"` default. `hud_corner`
   still controls the corner for both styles.
@@ -33,16 +53,20 @@
   the tachometer, redline and engaged gear are live) and still returns the
   original update untouched — no clamping, no writes, traffic never read. The
   auto tick runs the same UI gate there (pause, phone screens, weapon out,
-  shop/list menus, VISE menu) and the script runs the prompt/phone/weapon/pause
-  checks while the full gauge is shown; telemetry emits every tick in a vehicle
-  so the needle and MPH are smooth. Indicator/off keep the 1.2/1.3 minimal
-  pass-through path, and disabled/faulted/temporary-auto detours still read
-  nothing.
-- **Tests/docs.** Luau pure suites grew to 59 tests (HUD style/migration, full
-  gauge data helpers, layout and drawing coverage); native host checks remain
-  411 passed, 0 failed. README, PROTOCOL, SPEC, docs/current-state,
-  docs/how-it-works, docs/testing updated; credits note the visual inspiration
-  from Villain-GH/victory-mods (independent implementation, no code copied).
+  shop/list menus, VISE menu), throttled to 10 Hz for the heavier screen/pause
+  reads (cheap flags still every tick); the script runs the prompt latch every
+  tick and throttles its automatic-mode phone/weapon/pause native queries to
+  10 Hz. Full-gauge telemetry emits at ~30 Hz in a vehicle (10 Hz on foot) so
+  needle and MPH stay smooth without a 60 Hz event stream. Indicator/off keep
+  the 1.2/1.3 minimal pass-through path, and disabled/faulted/temporary-auto
+  detours still read nothing.
+- **Tests/docs.** Luau pure suites grew to 62 tests (HUD style/migration, full
+  gauge data helpers, layout, fixed MPH digit slots, chip layout/backgrounds,
+  single mode-label slot, font-readiness/caching and draw-call bounds); native
+  host checks remain 411 passed, 0 failed. README, PROTOCOL, SPEC,
+  docs/current-state, docs/how-it-works, docs/testing updated; credits note the
+  visual inspiration from Villain-GH/victory-mods (independent implementation,
+  no code copied).
 
 ## 1.3.0
 

@@ -118,13 +118,16 @@ seconds as a heartbeat.
 
 Emitted at **10 Hz**, immediately after a refused shift, and immediately when
 `ui_blocked`, `single_gear`, `masked` or `in_vehicle` changes. With
-`hud_style: "full"` the emit rate is **every tick while in a vehicle** (both
-manual and automatic) so the tachometer needle and MPH are smooth; on foot the
-10 Hz heartbeat is kept. In automatic with the full gauge on, the tick runs the
-player/in-vehicle query, speed, exact gearbox link, read-only snapshot, 4 Hz
-fuel/engine health sampling and the UI screen checks; with the indicator, off,
-or on foot it uses the minimal pass-through heartbeat (low-rate in-vehicle query
-at heartbeat time, per-tick gearbox/screen/raw checks skipped).
+`hud_style: "full"` the emit rate is about **30 Hz while in a vehicle**
+(`kFullTelemetryInterval = 0.033`, both manual and automatic) so the tachometer
+needle and MPH are smooth without a 60 Hz event stream; on foot the 10 Hz
+heartbeat is kept. In automatic with the full gauge on, the tick runs the
+player/in-vehicle/speed query and read-only snapshot every tick, the exact
+gearbox link check at 4 Hz (immediate on entering/leaving), fuel/engine health
+at 4 Hz, and the heavier UI screen/pause checks at 10 Hz (cheap `ui_open`,
+phone/weapon and VISE-menu flags still every tick). With the indicator, off, or
+on foot it uses the minimal pass-through heartbeat (low-rate in-vehicle query at
+heartbeat time, per-tick gearbox/screen/raw checks skipped).
 
 ```json
 {
@@ -225,8 +228,13 @@ style while LB or any D-pad direction is held for 0.5 s (cached from
 release so the game's prompt/wheel rows and options finish animating out; the
 same latch also enters the script's `ui_open` prompt gate so B/X belong to
 those options, and returns with it 0.5 s after release. While the full gauge is
-active in automatic, the script runs the prompt/phone/weapon/pause checks in a
-vehicle too (it still skips them on foot and with indicator/off).
+active in automatic, the script runs the prompt latch every tick in a vehicle
+and throttles its phone/weapon/pause native queries to 10 Hz (manual keeps the
+every-tick checks; on foot and with indicator/off they are skipped as before).
+The full gauge has no shift-light logic (removed in 2.0); its single
+`MANUAL`/`AUTO` label, fixed MPH digit slots and fixed-width semitransparent
+fuel/engine chips are drawn from cached metrics/geometry without per-frame
+`measure_text` or `load_font` calls.
 
 ### `vise:manuals.raw_input` — on B/X state changes
 

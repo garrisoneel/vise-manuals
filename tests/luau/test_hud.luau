@@ -133,7 +133,7 @@ H.test("input debug shows buttons, mode and gearbox state", function()
     H.eq(lines[3], "G sel=1 eng=1 want=1 v=Y id=Y en=Y dry=N")
     H.eq(lines[4], "R min=0 max=6 first=1 rev=0 ref=-")
     H.eq(lines[5], "CAR=Y RT=0.34 CT=0.33 KN=Y last=UP")
-    H.eq(lines[6], "RPM 3210 / 6000 (54%) SHIFT=N")
+    H.eq(lines[6], "RPM 3210 / 6000 (54%)")
 end)
 
 H.test("input debug survives missing telemetry", function()
@@ -142,64 +142,25 @@ H.test("input debug survives missing telemetry", function()
     H.eq(lines[3], "G sel=- eng=- want=- v=? id=? en=? dry=?")
     H.eq(lines[4], "R min=- max=- first=- rev=- ref=-")
     H.eq(lines[5], "CAR=? RT=0.00 CT=0.00 KN=? last=-")
-    H.eq(lines[6], "RPM - / - (-) SHIFT=N")
+    H.eq(lines[6], "RPM - / - (-)")
 end)
 
-H.test("near redline triggers 500 rpm before the redline", function()
-    H.ok(Hud.near_redline({ readable = true, rpm = 6500, redline = 7000 }))
-    H.ok(Hud.near_redline({ readable = true, rpm = 7000, redline = 7000 }))
-    H.not_ok(Hud.near_redline({ readable = true, rpm = 6499, redline = 7000 }))
-    H.ok(Hud.near_redline({ readable = true, rpm = 8500, redline = 9000 }))
-    H.not_ok(Hud.near_redline({ readable = true, rpm = 8499, redline = 9000 }))
-    H.not_ok(Hud.near_redline({ readable = true, rpm = 6500, redline = 0 }))
-    H.not_ok(Hud.near_redline({ readable = false, rpm = 7000, redline = 7000 }))
-    H.not_ok(Hud.near_redline({ readable = true, rpm = 0 / 0, redline = 7000 }))
-    H.not_ok(Hud.near_redline(nil))
-end)
-
-H.test("shift light is steady at 500 rpm and flashes right at redline", function()
-    local steady = { readable = true, rpm = 6600, redline = 7000 }
-    H.ok(Hud.shift_light_on(steady, 0.0))
-    H.ok(Hud.shift_light_on(steady, 0.25))
-    H.ok(Hud.shift_light_on(steady, nil))
-
-    H.ok(Hud.redline_flash({ readable = true, rpm = 6900, redline = 7000 }))
-    H.not_ok(Hud.redline_flash(steady))
-    H.not_ok(Hud.redline_flash({ readable = true, rpm = 6899, redline = 7000 }))
-
-    -- Never flash in the top gear: stay steady on near the redline instead.
-    local top = { readable = true, rpm = 6950, redline = 7000, gear = 6, max = 6 }
-    H.ok(Hud.in_top_gear(top))
-    H.not_ok(Hud.redline_flash(top))
-    H.ok(Hud.shift_light_on(top, 0.0))
-    H.ok(Hud.shift_light_on(top, 0.25))
-    H.ok(Hud.near_redline(top))
-    H.not_ok(Hud.in_top_gear({ gear = 5, max = 6 }))
-    H.not_ok(Hud.in_top_gear({ gear = 3 }))
-
-    local flashing = { readable = true, rpm = 6950, redline = 7000 }
-    H.ok(Hud.shift_light_on(flashing, 0.0))
-    H.ok(Hud.shift_light_on(flashing, 0.19))
-    H.not_ok(Hud.shift_light_on(flashing, 0.2))
-    H.not_ok(Hud.shift_light_on(flashing, 0.39))
-    H.ok(Hud.shift_light_on(flashing, 0.4))
-    H.ok(Hud.shift_light_on(flashing, nil)) -- steady warning without a clock
-    H.not_ok(Hud.shift_light_on({ readable = true, rpm = 5000, redline = 7000 }, 0.0))
-end)
-
-H.test("only the pink accent changes for the shift light", function()
-    local alpha = 0
-    local border_alpha = 0
+H.test("the compact card accent is steady (no shift light) and red on refusal", function()
+    local accent = nil
+    local border = nil
+    local gear_colour = nil
     local ui = {
-        draw_rect = function(_, _, w, _, _, _, _, a)
+        draw_rect = function(_, _, w, _, r, g, b, a)
             if w == 26 then
-                alpha = a
+                accent = { r, g, b, a }
             end
         end,
-        draw_rect_outline = function(_, _, _, _, _, _, _, a)
-            border_alpha = a
+        draw_rect_outline = function(_, _, _, _, r, g, b, a)
+            border = { r, g, b, a }
         end,
-        draw_text = function() end,
+        draw_text = function(_, _, _, r, g, b)
+            gear_colour = { r, g, b }
+        end,
         measure_text = function() return 10, 40 end,
         load_font = function() return 1 end,
     }
@@ -209,25 +170,36 @@ H.test("only the pink accent changes for the shift light", function()
         gear = 3,
         reverse = 0,
         readable = true,
-        rpm = 6950,
+        rpm = 4000,
         redline = 7000,
-        gear = 3,
         max = 6,
     }
     Hud.draw(ui, telemetry, { hud = true }, 1920, 1080, 0.05)
-    H.ok(alpha > 0.9, "bright accent during the flash")
-    H.ok(border_alpha < 0.3, "border does not flash")
-    Hud.draw(ui, telemetry, { hud = true }, 1920, 1080, 0.25)
-    H.ok(alpha < 0.5, "dim accent between flashes")
-    H.ok(border_alpha < 0.3, "border stays steady between flashes")
+    local steady = { accent[1], accent[2], accent[3], accent[4] }
+    H.ok(steady[1] > 0.8 and steady[2] < 0.7 and steady[4] > 0.9, "muted steady pink accent")
+    H.ok(border[2] > 0.5, "normal muted border")
 
-    telemetry.rpm = 6600 -- steady on, no flash yet
-    Hud.draw(ui, telemetry, { hud = true }, 1920, 1080, 0.25)
-    H.ok(alpha > 0.9, "steady accent from 500 rpm before redline")
+    -- Revving to the redline no longer changes the card at all.
+    telemetry.rpm = 7000
+    Hud.draw(ui, telemetry, { hud = true }, 1920, 1080, 0.05)
+    H.eq(accent[1], steady[1])
+    H.eq(accent[2], steady[2])
+    H.eq(accent[3], steady[3])
+    H.eq(accent[4], steady[4])
+    H.eq(border[2], 0.66)
 
-    telemetry.rpm = 6400 -- below the shift light
-    Hud.draw(ui, telemetry, { hud = true }, 1920, 1080, 0.25)
-    H.ok(alpha < 0.5, "dim accent below the on margin")
+    telemetry.refused = true
+    Hud.draw(ui, telemetry, { hud = true }, 1920, 1080, 0.05)
+    H.ok(accent[1] > 0.8 and accent[2] < 0.5, "refused accent turns muted red")
+    H.ok(border[1] > 0.8 and border[2] < 0.5, "refused border turns muted red")
+    H.ok(gear_colour[1] > 0.8 and gear_colour[2] < 0.5, "refused gear number turns muted red")
+end)
+
+H.test("shift indicator helpers are gone", function()
+    H.eq(Hud.near_redline, nil)
+    H.eq(Hud.redline_flash, nil)
+    H.eq(Hud.shift_light_on, nil)
+    H.eq(Hud.in_top_gear, nil)
 end)
 
 -- ---------------------------------------------------------------------------
@@ -306,14 +278,14 @@ H.test("needle follows live rpm and clamps to the scale", function()
     H.near(Hud.needle_fraction(nil, scale), 0, 1e-9)
 end)
 
-H.test("full gauge gear and manual light follow the mode", function()
+H.test("full gauge gear and the single mode label follow the mode", function()
     H.eq(Hud.cluster_gear_text({ manual = true, gear = 3, reverse = 0 }), "3")
     H.eq(Hud.cluster_gear_text({ manual = false, readable = true, engaged = 2, reverse = 0 }), "2")
     H.eq(Hud.cluster_gear_text({ manual = false, readable = true, engaged = 0, reverse = 0 }), "R")
     H.eq(Hud.cluster_gear_text({ manual = false, readable = false, engaged = 2, reverse = 0 }), "--")
     H.eq(Hud.cluster_gear_text(nil), "--")
     local label, lit = Hud.manual_indicator({ manual = true })
-    H.eq(label, "MAN")
+    H.eq(label, "MANUAL")
     H.ok(lit)
     label, lit = Hud.manual_indicator({ manual = false })
     H.eq(label, "AUTO")
@@ -335,18 +307,35 @@ H.test("fuel and engine condition percentages and tones", function()
     H.eq(Hud.engine_percent({ engine_health = -1 }), nil)
     H.eq(Hud.percent_text(38), "38%")
     H.eq(Hud.percent_text(nil), "--")
+    -- Muted GTA VI-leaning tones: sage green, sand amber, soft coral, never neon.
     local r, g, b = Hud.engine_tone(96)
-    H.ok(g > r and g > b)
+    H.ok(g > r and g > b, "healthy engine is muted green")
+    H.ok(g < 0.8, "green is muted, not neon")
+    local hr, hg, hb = r, g, b
+    r, g, b = Hud.engine_tone(60)
+    H.ok(r == hr and g == hg and b == hb, "healthy threshold")
     r, g, b = Hud.engine_tone(40)
-    H.ok(r > 0.9 and g > 0.6 and b < 0.4)
+    H.ok(r > 0.7 and g > 0.5 and b < 0.5, "worn engine is muted amber")
+    local mr, mg, mb = r, g, b
+    r, g, b = Hud.engine_tone(30)
+    H.ok(r == mr and g == mg and b == mb, "warn threshold")
     r, g, b = Hud.engine_tone(10)
-    H.ok(r > 0.9 and g < 0.4)
+    H.ok(r > 0.7 and g < 0.5, "damaged engine is muted red")
+    local lr, lg, lb = r, g, b
+    r, g, b = Hud.engine_tone(29)
+    H.ok(r == lr and g == lg and b == lb, "low threshold")
     r, g, b = Hud.engine_tone(nil)
     H.ok(r < 0.6 and g < 0.6)
     r, g, b = Hud.fuel_tone(50)
-    H.ok(r > 0.9 and g > 0.6)
+    H.ok(r > 0.7 and g > 0.5 and g < 0.8, "fuel is warm sand")
+    local fr, fg, fb = r, g, b
+    r, g, b = Hud.fuel_tone(16)
+    H.ok(r == fr and g == fg and b == fb, "normal fuel tone")
     r, g, b = Hud.fuel_tone(10)
-    H.ok(g < 0.4)
+    H.ok(r > 0.7 and g < 0.5, "low fuel is muted red")
+    local dr, dg, db = r, g, b
+    r, g, b = Hud.fuel_tone(15)
+    H.ok(r == dr and g == dg and b == db, "low fuel threshold")
 end)
 
 H.test("full gauge layout follows corner and scales with height", function()
@@ -376,33 +365,71 @@ H.test("full gauge layout follows corner and scales with height", function()
     H.near(unknown.y, br.y, 1e-9)
 end)
 
-local function cluster_ui()
-    local record = { texts = {}, rects = {}, outlines = {}, lines = 0 }
+local function cluster_ui(options)
+    options = options or {}
+    local record = {
+        texts = {},
+        rects = {},
+        outlines = {},
+        lines = 0,
+        measure_calls = 0,
+        load_calls = 0,
+    }
     record.ui = {
         draw_rect = function(x, y, w, h, r, g, b, a, rounding)
-            table.insert(record.rects, { x = x, y = y, w = w, h = h, r = r, g = g, b = b, a = a })
+            table.insert(record.rects, { x = x, y = y, w = w, h = h, r = r, g = g, b = b, a = a,
+                rounding = rounding })
         end,
-        draw_rect_outline = function(x, y, w, h, r, g, b, a)
-            table.insert(record.outlines, { r = r, g = g, b = b, a = a, w = w, h = h })
+        draw_rect_outline = function(x, y, w, h, r, g, b, a, rounding, thickness)
+            table.insert(record.outlines, { x = x, y = y, w = w, h = h, r = r, g = g, b = b, a = a,
+                rounding = rounding, thickness = thickness })
         end,
-        draw_line = function() record.lines += 1 end,
-        draw_text = function(x, y, text) table.insert(record.texts, tostring(text)) end,
-        measure_text = function(text) return #text * 10, 20 end,
-        load_font = function() return 1 end,
+        draw_line = function()
+            record.lines += 1
+        end,
+        draw_text = function(x, y, text, r, g, b, a, font)
+            table.insert(record.texts, { x = x, y = y, text = tostring(text), r = r, g = g, b = b,
+                a = a, font = font })
+        end,
+        measure_text = function(text, font)
+            record.measure_calls += 1
+            if options.measure_text then
+                return options.measure_text(text, font)
+            end
+            return #text * 10, 20
+        end,
+        load_font = function()
+            record.load_calls += 1
+            return 1
+        end,
     }
     return record
 end
 
-local function has_text(record, value)
-    for _, text in ipairs(record.texts) do
-        if text == value then
-            return true
+local function find_text(record, value)
+    for _, item in ipairs(record.texts) do
+        if item.text == value then
+            return item
         end
     end
-    return false
+    return nil
 end
 
-H.test("full gauge draws the dial, gear, speed, fuel and engine condition", function()
+local function has_text(record, value)
+    return find_text(record, value) ~= nil
+end
+
+local function count_rects_width(record, width)
+    local count = 0
+    for _, rect in ipairs(record.rects) do
+        if math.abs(rect.w - width) < 0.01 then
+            count += 1
+        end
+    end
+    return count
+end
+
+H.test("full gauge draws the dial, gear, speed, fuel and engine chips", function()
     local record = cluster_ui()
     local telemetry = {
         in_vehicle = true,
@@ -418,21 +445,201 @@ H.test("full gauge draws the dial, gear, speed, fuel and engine condition", func
         engine_health = 0.96,
     }
     Hud.draw(record.ui, telemetry, { hud_style = "full", hud_corner = "br" }, 1920, 1080, 0.1)
-    H.ok(record.lines > 100, "dial arc, ticks, needle and bars are drawn")
+    H.ok(record.lines > 90, "dial arc, ticks, needle and bars are drawn")
+    H.ok(record.lines < 190, "draw call count stays bounded")
     H.ok(#record.rects > 5)
-    H.ok(#record.outlines >= 1, "centre gear ring")
-    H.ok(has_text(record, "MAN"), "manual indicator light")
+    H.ok(#record.outlines >= 3, "gear ring and two chip outlines")
+    H.ok(has_text(record, "MANUAL"), "single mode label")
+    H.eq(find_text({ texts = record.texts }, "MAN") == nil, true)
+    H.eq(find_text({ texts = record.texts }, "AUTO") == nil, true)
+    H.eq(find_text({ texts = record.texts }, "MANUAL") ~= nil, true)
     H.ok(has_text(record, "MPH"), "units")
-    H.ok(has_text(record, "0") and has_text(record, "57"), "057 with dimmed leading zero")
-    H.ok(has_text(record, "3"), "gear in the centre")
-    H.ok(has_text(record, "FUEL 38%"))
-    H.ok(has_text(record, "ENGINE 96%"))
-    for _, digit in ipairs({ "1", "2", "4", "5", "6", "7", "8" }) do
+    H.ok(has_text(record, "FUEL") and has_text(record, "38%"), "fuel chip text")
+    H.ok(has_text(record, "ENGINE") and has_text(record, "96%"), "engine chip text")
+    -- Scale labels 0..8 are all present.
+    for _, digit in ipairs({ "0", "1", "2", "3", "4", "5", "6", "7", "8" }) do
         H.ok(has_text(record, digit), "scale number " .. digit)
+    end
+    -- No shift-light pill remains (old pill width was 26 * 0.85).
+    H.eq(count_rects_width(record, 22.1), 0)
+end)
+
+H.test("full gauge scale labels are centred at their radial slots (including 1)", function()
+    local record = cluster_ui()
+    local layout = Hud.cluster_layout("br", 1920, 1080)
+    Hud.draw(record.ui, {
+        in_vehicle = true, manual = true, readable = true, gear = 3, reverse = 0,
+        rpm = 4000, redline = 7000, speed = 25.5, fuel = 0.5, engine_health = 1.0,
+    }, { hud_style = "full" }, 1920, 1080, 0.1)
+    local start = math.rad(135)
+    local sweep = math.rad(270)
+    for index = 0, 8 do
+        local angle = start + sweep * (index / 8)
+        local ex = layout.cx + math.cos(angle) * layout.radius * 0.72
+        local ey = layout.cy + math.sin(angle) * layout.radius * 0.72
+        local found = false
+        for _, item in ipairs(record.texts) do
+            if item.text == tostring(index) and math.abs(item.y - (ey - 10)) < 1e-6
+                and math.abs(item.x - (ex - 5)) < 1e-6 then
+                found = true
+                break
+            end
+        end
+        H.ok(found, "scale label " .. index .. " is centred on its radial slot")
     end
 end)
 
-H.test("full gauge shows AUTO and the car's own gear while automatic", function()
+H.test("full gauge text is not drawn from a not-ready font and is cached after warm-up", function()
+    local ready = false
+    local record = cluster_ui({
+        measure_text = function(text)
+            if not ready then
+                return 0, 0
+            end
+            return #text * 10, 20
+        end,
+    })
+    local telemetry = {
+        in_vehicle = true,
+        manual = true,
+        readable = true,
+        gear = 3,
+        reverse = 0,
+        rpm = 4000,
+        redline = 7000,
+        speed = 25.5,
+        fuel = 0.384,
+        engine_health = 0.96,
+    }
+    -- First frame: fonts are still building; nothing is painted from zero metrics.
+    Hud.draw(record.ui, telemetry, { hud_style = "full" }, 1920, 1080, 0.1)
+    H.eq(#record.texts, 0)
+    H.eq(record.lines, 0)
+    H.eq(#record.rects, 0)
+
+    ready = true
+    Hud.draw(record.ui, telemetry, { hud_style = "full" }, 1920, 1080, 0.1)
+    H.ok(has_text(record, "MANUAL") and has_text(record, "MPH"))
+    H.ok(has_text(record, "FUEL") and has_text(record, "38%"))
+    H.ok(has_text(record, "ENGINE") and has_text(record, "96%"))
+    local measures = record.measure_calls
+    local loads = record.load_calls
+    H.ok(measures > 0 and loads > 0)
+
+    -- Steady state: no measure_text or load_font calls at all.
+    Hud.draw(record.ui, telemetry, { hud_style = "full" }, 1920, 1080, 0.2)
+    H.eq(record.measure_calls, measures)
+    H.eq(record.load_calls, loads)
+end)
+
+H.test("full gauge speed digits use fixed slots and leading zeros dim only their slot", function()
+    local record = cluster_ui()
+    local layout = Hud.cluster_layout("br", 1920, 1080)
+    local speed_y = layout.cy + layout.radius * 0.35
+    local function speed_draws(mph)
+        record.texts = {}
+        Hud.draw(record.ui, {
+            in_vehicle = true, manual = true, readable = true, gear = 3, reverse = 0,
+            rpm = 4000, redline = 7000,
+            speed = mph / Hud.MPH_PER_MPS,
+            fuel = 0.5, engine_health = 1.0,
+        }, { hud_style = "full" }, 1920, 1080, 0.1)
+        local slots = {}
+        for _, item in ipairs(record.texts) do
+            if math.abs(item.y - speed_y) < 0.01 then
+                table.insert(slots, item)
+            end
+        end
+        table.sort(slots, function(a, b) return a.x < b.x end)
+        return slots
+    end
+    local base = speed_draws(0)
+    H.eq(#base, 3)
+    H.eq(base[1].text .. base[2].text .. base[3].text, "000")
+    H.ok(base[1].r < 0.5 and base[2].r < 0.5 and base[3].r > 0.8,
+        "leading zeros dim, last digit bright")
+    local xs = { base[1].x, base[2].x, base[3].x }
+
+    local function check_slots(mph, digits, dim)
+        local slots = speed_draws(mph)
+        H.eq(#slots, 3, "three fixed slots at " .. mph .. " mph")
+        local joined = ""
+        for i = 1, 3 do
+            H.near(slots[i].x, xs[i], 1e-6, "slot x never moves at " .. mph .. " mph")
+            joined = joined .. slots[i].text
+            if dim[i] then
+                H.ok(slots[i].r < 0.5, "dim slot " .. i .. " at " .. mph)
+            else
+                H.ok(slots[i].r > 0.8, "bright slot " .. i .. " at " .. mph)
+            end
+        end
+        H.eq(joined, digits)
+    end
+    check_slots(5, "005", { true, true, false })
+    check_slots(57, "057", { true, false, false })
+    check_slots(100, "100", { false, false, false })
+end)
+
+H.test("full gauge chips have fixed non-overlapping semitransparent backgrounds", function()
+    local record = cluster_ui()
+    local telemetry = {
+        in_vehicle = true,
+        manual = true,
+        readable = true,
+        gear = 3,
+        reverse = 0,
+        rpm = 4000,
+        redline = 7000,
+        speed = 25.5,
+        fuel = 0.384,
+        engine_health = 0.96,
+    }
+    Hud.draw(record.ui, telemetry, { hud_style = "full" }, 1920, 1080, 0.1)
+    local chips = {}
+    for _, rect in ipairs(record.rects) do
+        if rect.w > 80 and rect.h > 15 and rect.h < 45 then
+            table.insert(chips, rect)
+        end
+    end
+    table.sort(chips, function(a, b) return a.x < b.x end)
+    H.eq(#chips, 2)
+    local fuel_chip, engine_chip = chips[1], chips[2]
+    H.ok(fuel_chip.x + fuel_chip.w < engine_chip.x, "chips do not overlap")
+    H.ok(fuel_chip.w > 80 and engine_chip.w > 80)
+    H.ok(fuel_chip.a > 0.5 and fuel_chip.a < 1.0, "semitransparent chip background")
+    H.eq(fuel_chip.rounding, fuel_chip.h / 2, "pill rounding")
+    H.eq(engine_chip.rounding, engine_chip.h / 2)
+    H.eq(fuel_chip.y, engine_chip.y)
+
+    local fuel_label = find_text(record, "FUEL")
+    local fuel_val = find_text(record, "38%")
+    local engine_label = find_text(record, "ENGINE")
+    local engine_val = find_text(record, "96%")
+    H.ok(fuel_label.x >= fuel_chip.x and fuel_label.x < fuel_chip.x + fuel_chip.w)
+    H.ok(fuel_val.x > fuel_label.x and fuel_val.x + 30 <= fuel_chip.x + fuel_chip.w)
+    H.ok(engine_label.x >= engine_chip.x and engine_label.x < engine_chip.x + engine_chip.w)
+    H.ok(engine_val.x > engine_label.x and engine_val.x + 30 <= engine_chip.x + engine_chip.w)
+    -- Chip widths stay fixed when the values change (100% uses the reserved slots).
+    local before = { fuel_chip.w, engine_chip.w }
+    record.rects = {}
+    record.texts = {}
+    telemetry.fuel = 1.0
+    telemetry.engine_health = 0.05
+    Hud.draw(record.ui, telemetry, { hud_style = "full" }, 1920, 1080, 0.2)
+    local after = {}
+    for _, rect in ipairs(record.rects) do
+        if rect.w > 80 and rect.h > 15 and rect.h < 45 then
+            table.insert(after, rect)
+        end
+    end
+    table.sort(after, function(a, b) return a.x < b.x end)
+    H.eq(#after, 2)
+    H.eq(after[1].w, before[1])
+    H.eq(after[2].w, before[2])
+    H.ok(has_text(record, "100%") and has_text(record, "5%"))
+end)
+
+H.test("full gauge shows one AUTO label and the car's own gear while automatic", function()
     local record = cluster_ui()
     local telemetry = {
         in_vehicle = true,
@@ -447,14 +654,33 @@ H.test("full gauge shows AUTO and the car's own gear while automatic", function(
         engine_health = -1,
     }
     Hud.draw(record.ui, telemetry, { hud_style = "full" }, 1920, 1080, 0.1)
-    H.ok(has_text(record, "AUTO"))
-    H.ok(not has_text(record, "MAN"))
+    local auto_text = find_text(record, "AUTO")
+    H.ok(auto_text ~= nil)
+    H.eq(find_text({ texts = record.texts }, "MANUAL") == nil, true)
     H.ok(has_text(record, "R"), "reverse on the centre disc")
-    H.ok(has_text(record, "FUEL --") and has_text(record, "ENGINE --"),
-        "unknown sensors show --")
+    local dashes = 0
+    for _, item in ipairs(record.texts) do
+        if item.text == "--" then
+            dashes += 1
+        end
+    end
+    H.eq(dashes, 2, "both unknown sensor chips show --")
+
+    -- MANUAL and AUTO share the exact same centre position.
+    local manual_record = cluster_ui()
+    telemetry.manual = true
+    telemetry.gear = 3
+    telemetry.readable = true
+    Hud.draw(manual_record.ui, telemetry, { hud_style = "full" }, 1920, 1080, 0.1)
+    local manual_text = find_text(manual_record, "MANUAL")
+    H.ok(manual_text ~= nil)
+    local auto_centre = auto_text.x + 4 * 10 / 2
+    local manual_centre = manual_text.x + 6 * 10 / 2
+    H.near(manual_centre, auto_centre, 1e-6, "mode label stays in one place")
+    H.eq(record.lines, manual_record.lines)
 end)
 
-H.test("full gauge marks a refused downshift red and keeps the shift light", function()
+H.test("full gauge marks a refused downshift red and has no shift light", function()
     local record = cluster_ui()
     local telemetry = {
         in_vehicle = true,
@@ -470,30 +696,17 @@ H.test("full gauge marks a refused downshift red and keeps the shift light", fun
         engine_health = 1.0,
         refused = true,
     }
-    -- Shift-light pill: width 26 * 0.85 at scale 1.
-    local function newest_pill()
-        local found
-        for _, rect in ipairs(record.rects) do
-            if math.abs(rect.w - 22.1) < 0.01 then
-                found = rect
-            end
-        end
-        return found
-    end
     Hud.draw(record.ui, telemetry, { hud_style = "full" }, 1920, 1080, 0.05)
     local ring = record.outlines[1]
-    H.ok(ring.r > 0.9 and ring.g < 0.4, "refused gear ring is red")
-    H.ok(newest_pill().a > 0.9, "bright pill right at redline (flash on)")
+    H.ok(ring.r > 0.75 and ring.g < 0.5, "refused gear ring is muted red")
+    H.eq(count_rects_width(record, 22.1), 0, "no shift indicator pill")
 
     telemetry.refused = false
+    record.outlines = {}
     Hud.draw(record.ui, telemetry, { hud_style = "full" }, 1920, 1080, 0.25)
-    ring = record.outlines[#record.outlines]
-    H.ok(ring.g > 0.8, "normal gear ring is green")
-    H.ok(newest_pill().a < 0.5, "dim pill between flashes")
-
-    telemetry.rpm = 6600
-    Hud.draw(record.ui, telemetry, { hud_style = "full" }, 1920, 1080, 0.25)
-    H.ok(newest_pill().a > 0.9, "steady pink pill from 500 rpm before redline")
+    ring = record.outlines[1]
+    H.ok(ring.g > 0.65 and ring.r < 0.6, "normal gear ring is muted green")
+    H.eq(count_rects_width(record, 22.1), 0)
 end)
 
 H.test("off style paints nothing and full gauge respects ui_blocked", function()

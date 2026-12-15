@@ -57,6 +57,8 @@ local input_send_accum = 0.0
 local last_sent_throttle = -1.0
 local last_sent_brake = -1.0
 local menu_poll_accum = 0.0
+local full_ui_accum = 0.0
+local full_ui_due = true
 local menu = nil
 
 local function emit(name, payload)
@@ -370,8 +372,23 @@ vise.on_tick(function(dt)
     local manual_active = manual == true
     local hud_full = Hud.style(settings) == "full"
     -- The full gauge is also shown in automatic, so in automatic + full style
-    -- it needs the same UI/prompt/phone/weapon gating as the manual HUD.
+    -- it needs the same UI/prompt/phone/weapon gating as the manual HUD. In
+    -- automatic those native queries are throttled to 10 Hz (manual keeps the
+    -- every-tick checks); the prompt latch still polls the pad every tick.
     local watch_hud = in_vehicle and (manual_active or hud_full)
+    local throttle_ui = (not manual_active) and watch_hud
+    local poll_ui = true
+    if throttle_ui then
+        full_ui_accum = full_ui_accum + step
+        if full_ui_accum >= 0.1 then
+            full_ui_accum = 0.0
+            full_ui_due = true
+        end
+        poll_ui = full_ui_due
+    else
+        full_ui_accum = 0.0
+        full_ui_due = true
+    end
     local pad = read_pad()
     -- LB or any D-pad direction opens the game's prompt/wheel rows and options;
     -- tracked in manual (and in automatic while the full gauge is shown; the
@@ -415,8 +432,8 @@ vise.on_tick(function(dt)
     -- unmasked), and on foot the phone/weapon/pause state does not affect the
     -- manual gearbox. Keep checking an already-open flag so it can clear after
     -- switching to auto or leaving the car.
-    local phone_active = false
-    if watch_hud or input_debug.phone_active or not have_telemetry then
+    local phone_active = input_debug.phone_active == true
+    if (poll_ui and (watch_hud or input_debug.phone_active)) or not have_telemetry then
         phone_active = game_phone_active()
     end
     if phone_active ~= input_debug.phone_active then
@@ -425,8 +442,8 @@ vise.on_tick(function(dt)
         emit(INPUT_EVENT, { phone_active = phone_active, manual = manual })
     end
 
-    local weapon_out = false
-    if watch_hud or input_debug.weapon_out or not have_telemetry then
+    local weapon_out = input_debug.weapon_out == true
+    if (poll_ui and (watch_hud or input_debug.weapon_out)) or not have_telemetry then
         weapon_out = game_weapon_out()
     end
     if weapon_out ~= input_debug.weapon_out then
@@ -435,8 +452,12 @@ vise.on_tick(function(dt)
         emit(INPUT_EVENT, { weapon_out = weapon_out, manual = manual })
     end
 
-    local check_pause = watch_hud or input_debug.ui_open or not have_telemetry
+    local check_pause = (poll_ui and watch_hud) or input_debug.ui_open
+        or not have_telemetry
     local ui_open = game_ui_open(phone_active, weapon_out, prompt_blocks, check_pause)
+    if throttle_ui and poll_ui then
+        full_ui_due = false
+    end
     if ui_open ~= input_debug.ui_open then
         input_debug.ui_open = ui_open
         raw_input = nil -- drop a B/X edge that belonged to the menu/phone/weapon/prompt

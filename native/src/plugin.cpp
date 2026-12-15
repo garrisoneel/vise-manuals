@@ -128,7 +128,13 @@ constexpr std::uint32_t kUiListMenuMaxItems = 64u;
 
 constexpr int kThrottleStaleTicks = 30; // ~0.5 s at 60 Hz
 constexpr double kTelemetryInterval = 0.1;
-constexpr double kSensorInterval = 0.25; // fuel/engine health sample rate (full gauge)
+// Full gauge: ~30 Hz telemetry in a vehicle (smooth needle/MPH without a 60 Hz
+// event stream), 4 Hz fuel/health, and the heavier automatic-mode UI/link
+// checks throttled to 10 Hz / 4 Hz.
+constexpr double kFullTelemetryInterval = 0.033;
+constexpr double kSensorInterval = 0.25;
+constexpr double kAutoUiCheckInterval = 0.1;
+constexpr double kAutoLinkCheckInterval = 0.25;
 constexpr double kLogInterval = 1.0;
 
 // ---------------------------------------------------------------------------
@@ -201,6 +207,10 @@ struct Shared {
     float engine_health = -1.0f;    // normalized 0..1, -1 unknown
     double since_sensors = 0.0;
     bool sensors_valid = false;
+    double auto_ui_accum = 0.0;
+    bool auto_ui_valid = false;
+    bool auto_ui_blocked = false;
+    double auto_link_accum = 0.0;
     double since_telemetry = 0.0;
     double since_log = 0.0;
     bool last_in_vehicle = false;
@@ -1218,33 +1228,47 @@ void VISE_CALL on_tick(void *, double dt_seconds)
                 if (in_vehicle)
                     speed = query_speed(ped);
             }
+            const bool was_in_vehicle = shared.in_vehicle.load(std::memory_order_relaxed);
+            const bool vehicle_changed = in_vehicle != was_in_vehicle;
             shared.in_vehicle.store(in_vehicle);
             shared.player_speed = speed;
             if (in_vehicle != shared.last_reported_in_vehicle) {
                 shared.last_reported_in_vehicle = in_vehicle;
                 shared.since_telemetry = kTelemetryInterval;
             }
-            update_exact_gearbox(ped, in_vehicle);
+            shared.auto_link_accum += dt_seconds;
+            if (vehicle_changed || !in_vehicle ||
+                shared.auto_link_accum >= kAutoLinkCheckInterval) {
+                shared.auto_link_accum = 0.0;
+                update_exact_gearbox(ped, in_vehicle);
+            }
             update_cluster_sensors(shared, ped, in_vehicle, dt_seconds);
-            const bool paused =
-                in_vehicle && g_host.has_natives() && query_bool0(kGetPauseStateFlags);
-            const bool phone_screen_open =
-                in_vehicle && (hud_screen_open(kCellphoneHash) ||
-                               hud_screen_open(kCellphoneCameraHash));
+            shared.auto_ui_accum += dt_seconds;
+            if (!shared.auto_ui_valid || !in_vehicle ||
+                shared.auto_ui_accum >= kAutoUiCheckInterval) {
+                shared.auto_ui_accum = 0.0;
+                shared.auto_ui_valid = in_vehicle;
+                const bool paused =
+                    in_vehicle && g_host.has_natives() && query_bool0(kGetPauseStateFlags);
+                const bool phone_screen_open =
+                    in_vehicle && (hud_screen_open(kCellphoneHash) ||
+                                   hud_screen_open(kCellphoneCameraHash));
+                const bool shop_menu_open = in_vehicle && hud_screen_open(kShopMenuHash);
+                const bool list_menu_open = in_vehicle && ui_list_menu_open();
+                shared.auto_ui_blocked =
+                    paused || phone_screen_open || shop_menu_open || list_menu_open;
+            }
             const bool phone_active = shared.phone_active.load(std::memory_order_relaxed);
             const bool weapon_out = shared.weapon_out.load(std::memory_order_relaxed);
-            const bool shop_menu_open = in_vehicle && hud_screen_open(kShopMenuHash);
-            const bool list_menu_open = in_vehicle && ui_list_menu_open();
             const bool ui_blocked =
-                paused || shared.ui_open.load(std::memory_order_relaxed) || phone_active ||
-                weapon_out || g_host.is_menu_open() || phone_screen_open ||
-                shop_menu_open || list_menu_open;
+                shared.auto_ui_blocked || shared.ui_open.load(std::memory_order_relaxed) ||
+                phone_active || weapon_out || g_host.is_menu_open();
             shared.last_ui_blocked = ui_blocked;
             shared.last_in_vehicle = in_vehicle;
             shared.last_single_gear = false;
             shared.last_stock_auto = phone_active || weapon_out;
             shared.since_telemetry += dt_seconds;
-            if (in_vehicle || shared.since_telemetry >= kTelemetryInterval) {
+            if (shared.since_telemetry >= kFullTelemetryInterval) {
                 shared.since_telemetry = 0.0;
                 vm::Snapshot snapshot;
                 std::uint32_t snapshot_seq = 0;
@@ -1259,6 +1283,10 @@ void VISE_CALL on_tick(void *, double dt_seconds)
             log_fault_change(shared);
             return;
         }
+        shared.auto_ui_valid = false;
+        shared.auto_ui_accum = 0.0;
+        shared.auto_ui_blocked = false;
+        shared.auto_link_accum = 0.0;
         if (!full_gauge)
             reset_cluster_sensors(shared);
         shared.since_telemetry += dt_seconds;
@@ -1379,6 +1407,10 @@ void VISE_CALL on_tick(void *, double dt_seconds)
     }
 
     // In vehicle manual path. Pause and menu checks only run here.
+    shared.auto_ui_valid = false;
+    shared.auto_ui_accum = 0.0;
+    shared.auto_ui_blocked = false;
+    shared.auto_link_accum = 0.0;
     const bool paused =
         g_host.has_natives() && query_bool0(kGetPauseStateFlags);
 
@@ -1584,7 +1616,9 @@ void VISE_CALL on_tick(void *, double dt_seconds)
         reset_cluster_sensors(shared);
 
     shared.since_telemetry += dt_seconds;
-    if (full_gauge || shared.since_telemetry >= kTelemetryInterval) {
+    const double telemetry_interval =
+        full_gauge ? kFullTelemetryInterval : kTelemetryInterval;
+    if (shared.since_telemetry >= telemetry_interval) {
         shared.since_telemetry = 0.0;
         emit_telemetry(snapshot, valid, shared.refusal, ui_blocked, single_gear,
                        suppress_shift_buttons);

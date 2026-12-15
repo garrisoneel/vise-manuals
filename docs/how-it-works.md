@@ -157,34 +157,40 @@ the gearbox.
 - The HUD runs in `vise.ui.on_hud`, so it never calls a native, and has two
   draws selected by `Hud.style(settings)`:
   - **Full gauge** (`hud_style = "full"`, default): `Hud.draw_cluster` draws the
-    round analog tachometer, centre gear disc, MAN/AUTO indicator, pink shift
-    pill, three-digit MPH with dimmed leading zeros, and curved fuel/engine
-    bars with readouts using `vise.ui` rectangles, lines, outlines and fonts.
+    muted-palette round analog tachometer, centre gear disc, one fixed
+    `MANUAL`/`AUTO` label with `MPH` opposite, fixed-slot three-digit MPH with
+    dimmed leading zeros, and curved fuel/engine bars with semitransparent
+    rounded FUEL/ENGINE chips using `vise.ui` rectangles, lines, outlines and
+    fonts. Layout, fonts, static measurements, digit-slot widths, chip metrics
+    and dial/bar point geometry are cached (no steady-state `measure_text`/
+    `load_font` calls; measurements are not cached until the font is ready).
     Shown in any vehicle (manual, automatic, one-gear), hidden on foot, behind
     `ui_blocked`, or by the script's prompt/pause/phone/weapon gate. Fuel and
     engine condition are plugin telemetry fields (`fuel`, `engine_health`,
-    `--` when unknown); automatic tach/gear comes from the read-only exact
-    gearbox snapshot.
-  - **Gear indicator** (`hud_style = "indicator"`): the compact GTA VI-inspired
-    deep-purple glass card with a pink/lilac accent showing only the selected
-    gear number while driving manual in a car. Hidden in automatic, on foot,
-    for one-gear cars (`single_gear`), and behind the same gates.
+    `--` when unknown, sampled 4 Hz; telemetry ~30 Hz in a vehicle); automatic
+    tach/gear comes from the read-only exact gearbox snapshot, with automatic
+    link/UI reads throttled (4 Hz / 10 Hz) and the script's automatic
+    phone/weapon/pause native queries at 10 Hz (manual unchanged).
+  - **Gear indicator** (`hud_style = "indicator"`): the pre-2.0 compact GTA
+    VI-inspired deep-purple glass card with a steady muted pink/lilac accent
+    showing only the selected gear number while driving manual in a car.
+    Hidden in automatic, on foot, for one-gear cars (`single_gear`), and behind
+    the same gates.
   - **Off**: nothing.
-  In both styles the pink accent is the shift indicator: dim by default, steady
-  normal pink from 500 rpm before redline, flashing normal pink right at
-  redline (100 rpm before; 2.5 Hz; the card border/dial ring never flashes),
-  steady in top gear (selected gear >= `max`). A refused downshift turns the
-  card border/accent or the gauge's gear ring red. The HUD hides whenever the
-  shared UI gate is active (`ui_blocked`: pause/map/phone-or-call/weapon-out/
-  VISE menu/shop/list menu) and while the LB or any-D-pad prompt is latched:
-  after 0.5 s of hold, then until 0.5 s after release (cached on the tick as
-  `prompt_held`, so the HUD stays up while the prompt opens, the prompt/wheel
-  rows and options are never covered, and the HUD waits for their close
-  animation); the script also hides it on its own `ui_open` tick state. With
-  the full gauge on, those script checks run in a vehicle in automatic as well.
-  The input `ui_open` prompt gate follows the same latch, releasing B/X while
-  latched and returning 0.5 s after release. A separate input-debug strip is
-  off by default and can be enabled in the menu.
+  There is no shift light (removed in 2.0; the tachometer shows the revs). A
+  refused downshift turns the card border/accent/gear or the gauge's gear ring
+  soft coral-red. The HUD hides whenever the shared UI gate is active
+  (`ui_blocked`: pause/map/phone-or-call/weapon-out/VISE menu/shop/list menu)
+  and while the LB or any-D-pad prompt is latched: after 0.5 s of hold, then
+  until 0.5 s after release (cached on the tick as `prompt_held`, so the HUD
+  stays up while the prompt opens, the prompt/wheel rows and options are never
+  covered, and the HUD waits for their close animation); the script also hides
+  it on its own `ui_open` tick state. With the full gauge on, those script
+  checks run in a vehicle in automatic as well (throttled as above; the prompt
+  latch still polls the pad every tick). The input `ui_open` prompt gate follows
+  the same latch, releasing B/X while latched and returning 0.5 s after release.
+  A separate input-debug strip is off by default and can be enabled in the
+  menu.
 - B and X are hidden from the game through VISE's `xinput1_4` proxy exports
   while manual driving is armed (`manual_ready`); the mod reads raw B/X through
   `vise_xinput_get_raw_state`. They are released in pause/phone/call/map/VISE
