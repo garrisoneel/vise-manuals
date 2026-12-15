@@ -7,7 +7,10 @@ local Settings = {}
 -- Bump when a default changes in a way an old saved table should follow once.
 -- Version 2: the HUD was redesigned, so the old default-on input debug strip
 -- is switched off for existing players; it stays a menu toggle.
-Settings.VERSION = 2
+-- Version 3 (2.0): the single `hud` on/off flag becomes `hud_style`
+-- ("full" | "indicator" | "off"); the full gauge is the new default and an
+-- old saved `hud: false` carries over as "off".
+Settings.VERSION = 3
 
 local MPH_TO_MPS = 0.44704
 Settings.MPH_TO_MPS = MPH_TO_MPS
@@ -17,7 +20,7 @@ Settings.DEFAULTS = {
     enabled = true,
     start_manual = false,
     pad_shift = "b_x",
-    hud = true,
+    hud_style = "full",
     hud_corner = "br",
     input_debug = false,
     over_rev = 115,
@@ -29,9 +32,11 @@ Settings.DEFAULTS = {
 }
 
 local PAD_SHIFT = { b_x = true, dpad = true, none = true }
+local HUD_STYLES = { full = true, indicator = true, off = true }
 local CORNERS = { br = true, bl = true, tr = true, tl = true }
 
 Settings.PAD_SHIFT_ORDER = { "b_x", "dpad", "none" }
+Settings.HUD_STYLE_ORDER = { "full", "indicator", "off" }
 
 -- Menu actions cycle through these presets. The stored sanitize range is wider,
 -- so values can also be hand-edited in the saved JSON.
@@ -46,6 +51,12 @@ local PAD_SHIFT_LABEL = {
     none = "off",
 }
 
+local HUD_STYLE_LABEL = {
+    full = "Full gauge",
+    indicator = "Gear indicator",
+    off = "Off",
+}
+
 function Settings.defaults()
     local copy = {}
     for key, value in Settings.DEFAULTS do
@@ -56,6 +67,10 @@ end
 
 function Settings.pad_shift_label(value)
     return PAD_SHIFT_LABEL[value] or PAD_SHIFT_LABEL.b_x
+end
+
+function Settings.hud_style_label(value)
+    return HUD_STYLE_LABEL[value] or HUD_STYLE_LABEL.full
 end
 
 function Settings.roll_speed_label(value)
@@ -100,8 +115,10 @@ function Settings.sanitize(raw)
     if type(raw.start_manual) == "boolean" then
         out.start_manual = raw.start_manual
     end
-    if type(raw.hud) == "boolean" then
-        out.hud = raw.hud
+    if type(raw.hud_style) == "string" and HUD_STYLES[raw.hud_style] then
+        out.hud_style = raw.hud_style
+    elseif legacy and raw.hud == false then
+        out.hud_style = "off"
     end
     if type(raw.input_debug) == "boolean" and not legacy then
         out.input_debug = raw.input_debug
@@ -162,6 +179,7 @@ function Settings.to_native(settings, manual)
         moving_speed_mps = settings.moving_speed_mph * MPH_TO_MPS,
         brake_threshold_percent = settings.brake_threshold_percent,
         brake_throttle_percent = settings.brake_throttle_percent,
+        hud_style = settings.hud_style,
     }
 end
 
@@ -188,6 +206,10 @@ end
 
 function Settings.next_pad_shift(current)
     return next_in(Settings.PAD_SHIFT_ORDER, current)
+end
+
+function Settings.next_hud_style(current)
+    return next_in(Settings.HUD_STYLE_ORDER, current)
 end
 
 function Settings.next_roll_speed(current)

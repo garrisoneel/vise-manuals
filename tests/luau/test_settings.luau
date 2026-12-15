@@ -6,7 +6,8 @@ H.test("defaults are what the README says", function()
     H.eq(s.enabled, true)
     H.eq(s.start_manual, false)
     H.eq(s.pad_shift, "b_x")
-    H.eq(s.hud, true)
+    H.eq(s.hud_style, "full")
+    H.eq(s.hud, nil) -- old on/off flag is replaced by hud_style
     H.eq(s.hud_corner, "br")
     H.eq(s.input_debug, false)
     H.eq(s.over_rev, 115)
@@ -40,7 +41,7 @@ H.test("valid values survive", function()
         enabled = false,
         start_manual = true,
         pad_shift = "dpad",
-        hud = false,
+        hud_style = "indicator",
         hud_corner = "tl",
         input_debug = true,
         over_rev = 130,
@@ -48,7 +49,7 @@ H.test("valid values survive", function()
     H.eq(s.enabled, false)
     H.eq(s.start_manual, true)
     H.eq(s.pad_shift, "dpad")
-    H.eq(s.hud, false)
+    H.eq(s.hud_style, "indicator")
     H.eq(s.hud_corner, "tl")
     H.eq(s.input_debug, true)
     H.eq(s.over_rev, 130)
@@ -59,6 +60,22 @@ H.test("old saved settings drop the debug overlay once", function()
     H.eq(s.input_debug, false)
     H.eq(s.reverse, nil) -- the removed reverse setting is ignored
     H.eq(s.version, Settings.VERSION)
+end)
+
+H.test("the old hud flag migrates to hud_style", function()
+    -- Existing saved tables (version < 3): an explicit off stays off, on
+    -- upgrades to the new full gauge default.
+    H.eq(Settings.sanitize({ version = 2, hud = false }).hud_style, "off")
+    H.eq(Settings.sanitize({ version = 2, hud = true }).hud_style, "full")
+    H.eq(Settings.sanitize({ hud = false }).hud_style, "off")
+    H.eq(Settings.sanitize({ hud = false }).hud, nil)
+    -- A current-version table ignores the removed key.
+    H.eq(Settings.sanitize({ version = Settings.VERSION, hud = false }).hud_style, "full")
+    -- Invalid styles fall back to the default; all three valid ones survive.
+    H.eq(Settings.sanitize({ version = Settings.VERSION, hud_style = "neon" }).hud_style, "full")
+    for _, style in Settings.HUD_STYLE_ORDER do
+        H.eq(Settings.sanitize({ version = Settings.VERSION, hud_style = style }).hud_style, style)
+    end
 end)
 
 H.test("over_rev is clamped and rounded", function()
@@ -199,6 +216,21 @@ H.test("the native payload carries what the plugin acts on", function()
     H.eq(payload.stall_idle_percent, nil)
     H.eq(payload.brake_threshold_percent, 75)
     H.eq(payload.brake_throttle_percent, 25)
+    H.eq(payload.hud_style, "full") -- tells the plugin to run the live full gauge
+    local indicator = Settings.defaults()
+    indicator.hud_style = "indicator"
+    H.eq(Settings.to_native(indicator, false).hud_style, "indicator")
+end)
+
+H.test("hud style cycles full -> indicator -> off and wraps", function()
+    H.eq(Settings.next_hud_style("full"), "indicator")
+    H.eq(Settings.next_hud_style("indicator"), "off")
+    H.eq(Settings.next_hud_style("off"), "full")
+    H.eq(Settings.next_hud_style("garbage"), "full")
+    H.eq(Settings.hud_style_label("full"), "Full gauge")
+    H.eq(Settings.hud_style_label("indicator"), "Gear indicator")
+    H.eq(Settings.hud_style_label("off"), "Off")
+    H.eq(Settings.hud_style_label(nil), "Full gauge")
 end)
 
 H.test("cycles wrap", function()
@@ -211,6 +243,9 @@ end)
 H.test("labels exist for every value", function()
     for _, value in Settings.PAD_SHIFT_ORDER do
         H.ok(#Settings.pad_shift_label(value) > 0)
+    end
+    for _, value in Settings.HUD_STYLE_ORDER do
+        H.ok(#Settings.hud_style_label(value) > 0)
     end
 end)
 

@@ -1,18 +1,20 @@
 # Current state — working exact gearbox link and manual control
 
-_Release 1.3.0 (verified in game: build 1.0.2.1, VISE 0.5.2 layer; builds on
-the 1.1.0 exact link, manual holding and phone/call resume, and adds the
-redline shift indicator and RPM/redline debug line, one-gear automatic,
-shop-menu and game list-menu gates (service stations), direct cellphone-screen
-detection for text/app phone opens, braking-only tunable near-stop roll,
-weapon-out temporary automatic, LB/any-D-pad prompt latch — 0.5 s hold to
-engage, 0.5 s after release to return — and tick/detour overhead reductions
-including the minimal auto/foot paths; the in-game FPS improvement was
-confirmed)._
+_Feature branch 2.0.0 work (not yet released; builds on release 1.3.0: verified
+in game, build 1.0.2.1, VISE 0.5.2 layer). 2.0.0 adds the full round HUD gauge
+(analog tachometer, digital MPH, centre gear, MAN indicator, shift light, fuel
+level, engine condition), the three-way `hud_style` setting (default `full`),
+and VISE-native fuel/engine-health sampling. The 2.0.0 feature-branch package
+was installed into the game layer (`packages/vise_manuals`) with the game
+closed for in-game testing; it is not released or tagged yet._
 
-Release source `.asi` SHA-256 (also the installed layer hash):
-`D5E7A279BF8ACDB4D029F95194F3F59B62571B5741154075FDEEC5D1BFB399A5`
-(it will change whenever the native plugin is rebuilt).
+Installed layer `.asi` SHA-256 (2.0.0 feature branch; release 1.3.0 was
+`D5E7A279BF8ACDB4D029F95194F3F59B62571B5741154075FDEEC5D1BFB399A5`):
+`93B5A4FD1D2A4399343D2B2618EF695E4EDB211453BF19612839CE953417AE50`
+(installed `main.luau` `6047F90C...`, `hud.luau` `2B86CCE1...`,
+`settings.luau` `094DF0E3...`, `controls.luau` `7F6C13BD...`,
+`vise.mod.json` version `2.0.0`; the `.asi` hash changes whenever the native
+plugin is rebuilt).
 
 The exact player-vehicle → gearbox link is working in game. Manual gear holding
 uses that real gearbox pointer, not throttle matching. Automatic is a pure
@@ -93,38 +95,70 @@ pass-through.
   pointer; SEH-guarded) and treats rows > 0 as `list_menu_open`. Shop, list and
   phone screens all set `ui_blocked`: B/X released, HUD hidden, script drops
   raw edges/cancels pending taps.
-- **HUD:** hidden in automatic, on foot, one-gear cars, with a weapon out,
-  while the **LB** or **any D-pad direction** prompt is latched (after 0.5 s of
-  hold and until 0.5 s after release, so it stays up while the prompt opens and
-  waits for the game's button-prompt/wheel rows and options to finish animating
-  out before returning), and whenever the shared UI gate is active (pause
-  menu, map, phone/call, VISE overlay menu, shop menus). In manual driving it is
-  a compact GTA VI-inspired
-  deep-purple glass card with a pink/lilac accent showing only the selected gear
-  number. The small pink accent is the shift indicator: dim by default, steady
-  normal pink from 500 rpm before redline, and flashing normal pink right at
-  redline (100 rpm before; 2.5 Hz; only the accent changes, never the card
-  border). In top gear (selected gear >= `max`) it never flashes, staying
-  steadily on near the redline. Absolute RPM margins are used instead of percentages so
-  high-revving cars do not light up too early; `rpm`/`redline` come from the
-  gearbox update args. Input debugging is a menu toggle, off by default, and
-  now includes a sixth line
-  `RPM <rpm> / <redline> (<percent>%) SHIFT=N/ON/FLASH`. The gear number uses
-  the bundled `Roboto-Medium.ttf` (falls back to the overlay font if
-  unavailable).
+- **HUD styles (`hud_style`, default `full`):**
+  - **`full` — round full gauge.** Drawn in Luau with `vise.ui` primitives
+    (`Hud.draw_cluster` in `hud.luau`, no natives on the render thread), look
+    inspired by Villain-GH/victory-mods' speedometer dial. Shows an open ring
+    arc (135° start, 270° sweep) with a redline band derived from the live
+    redline, 1000-rpm numbered ticks with 4 minor ticks per step, a white
+    needle at live `rpm/redline`, a green centre gear disc/ring (red when
+    `refused`), the `MAN` manual indicator light (orange in manual, dim `AUTO`
+    in automatic), the pink shift-light pill (same 1.3.0 `near_redline` /
+    `redline_flash` / `shift_light_on` / top-gear rules), digital three-digit
+    MPH (`speed` m/s × 2.23693629) with dimmed leading zeros, and curved
+    **FUEL** / **ENGINE** condition bars plus percentage readouts (`--` when
+    unknown). Anchored to `hud_corner`, scales with viewport height
+    (`viewport_h/1080`, clamped 0.5..2.0).
+  - **`indicator` — compact gear card.** The 1.3.0 GTA VI-inspired deep-purple
+    glass card with the pink/lilac accent, shown only in manual in a car; the
+    accent is the shift indicator (dim, steady pink 500 rpm before redline,
+    flashing within 100 rpm at 2.5 Hz, steady in top gear, red on refusal;
+    border never flashes). Hidden in automatic, on foot, in one-gear cars and
+    with `ui_blocked`.
+  - **`off` — no HUD.**
+  - Both styles hide on foot, with a weapon out, while **LB** or **any D-pad
+    direction** is latched (0.5 s hold, 0.5 s after release), and whenever the
+    shared UI gate is active (pause, map, phone/call/direct phone screens, VISE
+    overlay menu, shop/list menus, prompt latch). The full gauge is shown in
+    any vehicle, manual or automatic, and in one-gear cars.
+  - **Full-gauge data:** RPM/redline and the automatic gear come from the
+    existing gearbox snapshot; in automatic with `hud_style = "full"` the tick
+    resolves the player's exact gearbox link and the detour publishes a
+    read-only snapshot of that exact gearbox once per update (no clamp, no
+    write; traffic still returns before any read; disabled/faulted/phone/weapon
+    still read nothing). Fuel is sampled at 4 Hz through VISE's verified
+    `VEHICLE::_GET_VEHICLE_PETROL_CAPACITY_AND_LEVEL` (`0x9D3825FF88C2ACF0`,
+    out-floats capacity/level → level/capacity clamped 0..1) and engine
+    condition through `VEHICLE::GET_VEHICLE_ENGINE_HEALTH`
+    (`0xBC4DDF7E6F240053`, normalized 0..1 in GTA VI), exposed as telemetry
+    `fuel` and `engine_health` (-1 = unknown). Telemetry is emitted every tick
+    in a vehicle while `full` is active (10 Hz otherwise).
+  - The full gauge's auto-mode tick also runs the pause/phone-screen/shop/
+    list-menu/VISE-menu checks and the script runs its prompt/phone/weapon/pause
+    checks in a vehicle while the full gauge is on, so the gauge hides behind
+    the same gates as the compact card.
+  - Input debugging is a menu toggle, off by default, and includes a sixth line
+    `RPM <rpm> / <redline> (<percent>%) SHIFT=N/ON/FLASH`. Both styles use the
+    bundled `Roboto-Medium.ttf` (falls back to the overlay font if
+    unavailable).
 - **Performance / tick cost:** in manual with an exact link, the detour returns
   every traffic gearbox before reading memory; on foot with no exact link it
-  returns before reading too. Automatic mode takes a minimal pass-through tick
-  (no player/vehicle query, exact-link resolution, pause/shop/list/phone screen
-  reads, raw input poll or snapshot read; just event handling and a 10 Hz
-  telemetry heartbeat with a low-rate in-vehicle query). Manual on foot skips
-  the HUD screen table, pause native, list-menu reads, snapshot read and raw
-  poll. Raw B/X is polled/emitted only while masking is active (telemetry
-  `masked`; script prefers raw only then); throttle/brake events only while
-  manual in a vehicle, on changes plus a 10 Hz keepalive; weapon/pause native
-  queries, prompt D-pad reads and pad-axis events are skipped in auto/on foot;
-  the HUD callback returns before querying the viewport when nothing is drawn
-  and caches font/measurement; the menu bridge polls at 10 Hz.
+  returns before reading too. With `hud_style = "indicator"` or `"off"`,
+  automatic mode takes a minimal pass-through tick (no player/vehicle query,
+  exact-link resolution, pause/shop/list/phone screen reads, raw input poll or
+  snapshot read; just event handling and a 10 Hz telemetry heartbeat with a
+  low-rate in-vehicle query). With `hud_style = "full"`, automatic while in a
+  vehicle additionally runs the per-tick player/speed query, exact-link resolve,
+  read-only snapshot read, UI gates and 4 Hz fuel/health sampling, and emits
+  telemetry every tick; on foot it still only runs the 10 Hz heartbeat. Manual
+  on foot skips the HUD screen table, pause native, list-menu reads, snapshot
+  read and raw poll. Raw B/X is polled/emitted only while masking is active
+  (telemetry `masked`; script prefers raw only then); throttle/brake events only
+  while manual in a vehicle, on changes plus a 10 Hz keepalive; weapon/pause
+  native queries, prompt D-pad reads and pad-axis events are skipped in
+  auto/on foot unless the full gauge is showing in a vehicle; the HUD callback
+  returns before querying the viewport when nothing is drawn and caches
+  font/measurement; the menu bridge polls at 10 Hz.
 
 ## Exact vehicle → gearbox chain (build 1.0.2.1)
 
@@ -235,8 +269,21 @@ gear at the redline. The signature above fixes that; `CT` in telemetry is now
 
 ## Still open / next
 
-- In-game check of the one-gear automatic behavior (HUD hidden, B/X released,
-  no clamp; switch back to a multi-gear car resumes manual in 1st).
+- **2.0 full gauge in-game verification (not yet installed):** confirm the round
+  gauge rendering matches the dial reference (arc/ticks/labels, redline band,
+  needle, centre gear ring, MAN/AUTO light, shift pill, digital MPH with dimmed
+  leading zeros, curved fuel/engine bars and readouts, resolution scaling and all
+  four corners). Confirm `fuel` (`VEHICLE::_GET_VEHICLE_PETROL_CAPACITY_AND_LEVEL`)
+  and `engine_health` (`VEHICLE::GET_VEHICLE_ENGINE_HEALTH`) read plausible
+  0..100% values on gas and electric/damaged cars (and `--` when unavailable).
+  Confirm live RPM/gear in automatic with the full gauge does not alter shifting
+  or traffic (`writes=0`, no clamp) and that the gauge hides behind pause/map/
+  phone/call/weapon/shop/service-station/VISE menus and the LB/D-pad prompt
+  latch in automatic as well as manual. Confirm the **HUD: ...** menu cycle and
+  old-settings migration (`hud: false` → off).
+- In-game check of the one-gear automatic behavior (compact indicator hidden,
+  B/X released, no clamp; full gauge still shows speed/fuel/engine/gear; switch
+  back to a multi-gear car resumes manual in 1st).
 - In-game check of the shop-menu gate in Pay 'n' Spray / auto shop / mod shop:
   HUD hidden, B/X navigate the menu, no shifts, manual resumes on close.
 - In-game check of the braking-only near-stop roll from 2nd/3rd with the tuned
@@ -258,7 +305,6 @@ gear at the redline. The signature above fixes that; `CT` in telemetry is now
 - FPS check after the tick/detour reductions (especially on foot): if FPS is
   still lower with `vise_manuals` in auto/unloaded, the remaining cost is VISE
   itself or another mod rather than this package.
-- Adding more gear info to the HUD later if wanted.
-- Luau test suites live in `tests/luau/`. The standalone `luau` CLI is not
-  installed on the build machine; running them through VISE's offline Luau host
-  gives 45 passed, 0 failed. Native checks currently: 411 passed, 0 failed.
+- Luau test suites live in `tests/luau/` (run with `luau run_all.luau` or VISE's
+  offline Luau host): 59 passed, 0 failed. Native checks currently: 411 passed,
+  0 failed.

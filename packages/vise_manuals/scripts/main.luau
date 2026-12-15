@@ -120,10 +120,13 @@ local function bind_menu()
             save_settings()
         end)
 
-    page:add_toggle("hud", "Gear display", "Gear number while driving manual.", settings.hud,
-        function(on)
-            settings.hud = on
+    page:add_action("hud_style", "HUD: " .. Settings.hud_style_label(settings.hud_style),
+        "Full round gauge (tach, MPH, gear, fuel, engine), the compact gear indicator, or off.",
+        function()
+            settings.hud_style = Settings.next_hud_style(settings.hud_style)
+            page:set_label("hud_style", "HUD: " .. Settings.hud_style_label(settings.hud_style))
             save_settings()
+            send_settings()
         end)
 
     page:add_toggle("input_debug", "Input debug",
@@ -365,17 +368,22 @@ vise.on_tick(function(dt)
     local have_telemetry = type(telemetry) == "table"
     local in_vehicle = have_telemetry and telemetry.in_vehicle == true
     local manual_active = manual == true
+    local hud_full = Hud.style(settings) == "full"
+    -- The full gauge is also shown in automatic, so in automatic + full style
+    -- it needs the same UI/prompt/phone/weapon gating as the manual HUD.
+    local watch_hud = in_vehicle and (manual_active or hud_full)
     local pad = read_pad()
     -- LB or any D-pad direction opens the game's prompt/wheel rows and options;
-    -- only tracked in manual (the card is hidden in auto and shifts are ignored).
+    -- tracked in manual (and in automatic while the full gauge is shown; the
+    -- compact card is hidden in auto and shifts are ignored).
     -- The prompt only takes over once the button has been held for 0.5 s (quick
     -- taps, including D-pad shift taps, leave the HUD and B/X alone), and then
-    -- stays active until it has been released for 0.5 s so the card waits for
+    -- stays active until it has been released for 0.5 s so the HUD waits for
     -- the game's slow prompt/wheel close animation. While active it hides the
-    -- gear card and enters the script ui_open gate (B/X released, shift edges
+    -- HUD and enters the script ui_open gate (B/X released, shift edges
     -- dropped and pending taps cancelled).
     local prompt_down = false
-    if manual_active then
+    if manual_active or watch_hud then
         local dpad_any = pad_down(pad, "DPAD_UP") or pad_down(pad, "DPAD_DOWN")
             or pad_down(pad, "DPAD_LEFT") or pad_down(pad, "DPAD_RIGHT")
         local lb_down = pad_down(pad, "LB")
@@ -402,12 +410,13 @@ vise.on_tick(function(dt)
     local prompt_blocks = prompt_latched
 
     -- Phone/weapon/pause native checks only matter while driving manual in a
-    -- vehicle. In auto they are skipped (detour is already pass-through, HUD is
-    -- hidden, B/X are unmasked), and on foot the phone/weapon/pause state does
-    -- not affect the manual gearbox. Keep checking an already-open flag so it
-    -- can clear after switching to auto or leaving the car.
+    -- vehicle, or while the full gauge is shown in a vehicle. Otherwise in auto
+    -- they are skipped (detour is already pass-through, HUD is hidden, B/X are
+    -- unmasked), and on foot the phone/weapon/pause state does not affect the
+    -- manual gearbox. Keep checking an already-open flag so it can clear after
+    -- switching to auto or leaving the car.
     local phone_active = false
-    if (manual_active and in_vehicle) or input_debug.phone_active or not have_telemetry then
+    if watch_hud or input_debug.phone_active or not have_telemetry then
         phone_active = game_phone_active()
     end
     if phone_active ~= input_debug.phone_active then
@@ -417,7 +426,7 @@ vise.on_tick(function(dt)
     end
 
     local weapon_out = false
-    if (manual_active and in_vehicle) or input_debug.weapon_out or not have_telemetry then
+    if watch_hud or input_debug.weapon_out or not have_telemetry then
         weapon_out = game_weapon_out()
     end
     if weapon_out ~= input_debug.weapon_out then
@@ -426,8 +435,7 @@ vise.on_tick(function(dt)
         emit(INPUT_EVENT, { weapon_out = weapon_out, manual = manual })
     end
 
-    local check_pause = (manual_active and in_vehicle) or input_debug.ui_open
-        or not have_telemetry
+    local check_pause = watch_hud or input_debug.ui_open or not have_telemetry
     local ui_open = game_ui_open(phone_active, weapon_out, prompt_blocks, check_pause)
     if ui_open ~= input_debug.ui_open then
         input_debug.ui_open = ui_open

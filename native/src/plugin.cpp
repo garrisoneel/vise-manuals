@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -96,6 +97,14 @@ constexpr const char *kRawInputEvent = "vise:manuals.raw_input";
 
 constexpr std::uint64_t kGetPauseStateFlags = 0x720E1FEEB8C2F549ULL;
 
+// VISE-verified 1.0.2.1 vehicle natives (sdk/include/vise_natives.hpp and
+// profiles/natives.1.0.2.1.json) used by the 2.0 full gauge. In GTA VI
+// GET_VEHICLE_ENGINE_HEALTH returns normalized health [0..1] (1 = undamaged);
+// _GET_VEHICLE_PETROL_CAPACITY_AND_LEVEL sums the CFuelTank array into two
+// out-floats (capacity, level). Both run on the tick thread only.
+constexpr std::uint64_t kGetVehicleEngineHealth = 0xBC4DDF7E6F240053ULL;
+constexpr std::uint64_t kGetVehiclePetrolCapacityAndLevel = 0x9D3825FF88C2ACF0ULL;
+
 // HUD screen table (1.0.2.1): global pointer to a manager; manager+0x20 is a
 // JOAAT-sorted array of 16-byte { u32 hash; u32 pad; void* component } entries
 // and manager+0x28 is the u16 count. A screen's state getter (vtable+0x28)
@@ -119,6 +128,7 @@ constexpr std::uint32_t kUiListMenuMaxItems = 64u;
 
 constexpr int kThrottleStaleTicks = 30; // ~0.5 s at 60 Hz
 constexpr double kTelemetryInterval = 0.1;
+constexpr double kSensorInterval = 0.25; // fuel/engine health sample rate (full gauge)
 constexpr double kLogInterval = 1.0;
 
 // ---------------------------------------------------------------------------
@@ -143,6 +153,11 @@ struct Shared {
     std::atomic<bool> phone_active{false};
     std::atomic<bool> phone_screen_open{false};
     std::atomic<bool> weapon_out{false};
+    // True while the script's HUD style is "full": enables live telemetry,
+    // the read-only player-gearbox snapshot in automatic, and fuel/engine
+    // health sampling. The compact indicator and "off" leave the minimal
+    // pass-through path untouched.
+    std::atomic<bool> hud_full{false};
     std::atomic<int> mode{static_cast<int>(vm::Mode::Auto)};
     std::atomic<int> selected{vm::kNoGear};
     // True only while the manual selection is initialised, current and safe to
@@ -182,6 +197,10 @@ struct Shared {
     // Tick-thread only.
     vm::Selector selector{};
     float player_speed = 0.0f;
+    float vehicle_fuel = -1.0f;     // normalized 0..1, -1 unknown
+    float engine_health = -1.0f;    // normalized 0..1, -1 unknown
+    double since_sensors = 0.0;
+    bool sensors_valid = false;
     double since_telemetry = 0.0;
     double since_log = 0.0;
     bool last_in_vehicle = false;
@@ -472,18 +491,35 @@ float on_gearbox_update(void *gearbox, float throttle, float idle, float top,
                           a9, a10, a11, a12, a13, a14);
     };
 
-    // Automatic, disabled, faulted off, on the phone/call or with a weapon out:
-    // touch nothing, read nothing, just run the game's own transmission. This
-    // also keeps every traffic car on the stock path at all times. While
-    // temporarily automatic the game shifts itself; when it ends the tick
-    // re-inherits the car's current gear before manual clamping is armed again.
-    if (shared.mode.load(std::memory_order_relaxed) != static_cast<int>(vm::Mode::Manual) ||
-        !shared.enabled.load(std::memory_order_relaxed) ||
+    // Disabled, faulted off, on the phone/call or with a weapon out: touch
+    // nothing, read nothing, just run the game's own transmission. This also
+    // keeps every traffic car on the stock path at all times.
+    if (!shared.enabled.load(std::memory_order_relaxed) ||
         shared.faulted_off.load(std::memory_order_relaxed) ||
         shared.phone_active.load(std::memory_order_relaxed) ||
         shared.phone_screen_open.load(std::memory_order_relaxed) ||
         shared.weapon_out.load(std::memory_order_relaxed))
         return call_original();
+
+    // Automatic: pure pass-through. With the 2.0 full gauge active, the
+    // player's exact, already-linked gearbox is read once per update (read-only,
+    // never clamped) so the tachometer and gear indicator stay live in
+    // automatic; every other gearbox is untouched.
+    if (shared.mode.load(std::memory_order_relaxed) != static_cast<int>(vm::Mode::Manual)) {
+        if (!shared.hud_full.load(std::memory_order_relaxed))
+            return call_original();
+        const std::uintptr_t exact_auto =
+            shared.exact_gearbox.load(std::memory_order_relaxed);
+        if (exact_auto == 0 || reinterpret_cast<std::uintptr_t>(gearbox) != exact_auto)
+            return call_original();
+        vm::Snapshot auto_snapshot;
+        if (read_gearbox_guarded(gearbox, engine_speed, top, auto_snapshot) &&
+            auto_snapshot.readable) {
+            publish_snapshot(auto_snapshot);
+            shared.snapshot_gearbox.store(exact_auto, std::memory_order_relaxed);
+        }
+        return call_original();
+    }
 
     const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(gearbox);
     const std::uintptr_t exact = shared.exact_gearbox.load(std::memory_order_relaxed);
@@ -632,6 +668,88 @@ bool query_vehicle(const vise::NativeHandle &ped, vise::NativeHandle &vehicle) n
     return vehicle.valid();
 }
 
+bool query_native_f32(std::uint64_t native_hash, const vise::NativeHandle &handle,
+                      float &out) noexcept
+{
+    vise::NativeCall call;
+    if (!call.push_handle(handle))
+        return false;
+    if (g_host.invoke_native(native_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return false;
+    const std::uint32_t bits = static_cast<std::uint32_t>(call.ctx.returns[0]);
+    float value = 0.0f;
+    std::memcpy(&value, &bits, sizeof value);
+    if (!std::isfinite(value))
+        return false;
+    out = value;
+    return true;
+}
+
+// VEHICLE::GET_VEHICLE_ENGINE_HEALTH -> normalized [0..1] in GTA VI 1.0.2.1.
+bool query_engine_health(const vise::NativeHandle &vehicle, float &out) noexcept
+{
+    float health = 0.0f;
+    if (!query_native_f32(kGetVehicleEngineHealth, vehicle, health))
+        return false;
+    out = std::clamp(health, 0.0f, 1.0f);
+    return true;
+}
+
+// VEHICLE::_GET_VEHICLE_PETROL_CAPACITY_AND_LEVEL(vehicle, &capacity, &level)
+// sums the vehicle's fuel tanks. Returns level / capacity clamped to [0..1].
+bool query_petrol_fraction(const vise::NativeHandle &vehicle, float &out) noexcept
+{
+    float capacity = 0.0f;
+    float level = 0.0f;
+    vise::NativeCall call;
+    if (!call.push_handle(vehicle) ||
+        !call.push_u64(static_cast<std::uint64_t>(
+            reinterpret_cast<std::uintptr_t>(&capacity))) ||
+        !call.push_u64(static_cast<std::uint64_t>(
+            reinterpret_cast<std::uintptr_t>(&level))))
+        return false;
+    if (g_host.invoke_native(kGetVehiclePetrolCapacityAndLevel, call) != VISE_OK)
+        return false;
+    if (!std::isfinite(capacity) || !std::isfinite(level) || capacity <= 0.0f)
+        return false;
+    out = std::clamp(level / capacity, 0.0f, 1.0f);
+    return true;
+}
+
+void reset_cluster_sensors(Shared &shared) noexcept
+{
+    shared.vehicle_fuel = -1.0f;
+    shared.engine_health = -1.0f;
+    shared.since_sensors = 0.0;
+    shared.sensors_valid = false;
+}
+
+// Fuel and engine condition change slowly, so they are sampled at 4 Hz while
+// the full gauge is active and the player is in a vehicle.
+void update_cluster_sensors(Shared &shared, const vise::NativeHandle &ped,
+                            bool in_vehicle, double dt_seconds) noexcept
+{
+    if (!in_vehicle || !ped.valid()) {
+        reset_cluster_sensors(shared);
+        return;
+    }
+    shared.since_sensors += dt_seconds;
+    if (shared.sensors_valid && shared.since_sensors < kSensorInterval)
+        return;
+    shared.since_sensors = 0.0;
+    shared.sensors_valid = true;
+    vise::NativeHandle vehicle{};
+    if (!query_vehicle(ped, vehicle)) {
+        shared.vehicle_fuel = -1.0f;
+        shared.engine_health = -1.0f;
+        return;
+    }
+    float fuel = -1.0f;
+    shared.vehicle_fuel = query_petrol_fraction(vehicle, fuel) ? fuel : -1.0f;
+    float health = -1.0f;
+    shared.engine_health = query_engine_health(vehicle, health) ? health : -1.0f;
+}
+
 // Exact player-vehicle -> gearbox mapping. `vehicle+0x9C` is the vehicle's ECS
 // handle; the `CVehicleECS_C10` handling-component getter (RVA 0x5056860)
 // returns the component, and the gearbox is embedded at `C10 + 0x10`. That is
@@ -662,6 +780,7 @@ void update_exact_gearbox(const vise::NativeHandle &ped, bool in_vehicle) noexce
     if (!in_vehicle || !ped.valid() || g_image_base == 0 || !g_host.has_natives()) {
         if (shared.exact_gearbox.exchange(0) != 0)
             g_host.log(VISE_LOG_INFO, "vise-manuals: exact gearbox cleared");
+        shared.candidate.store(0, std::memory_order_relaxed);
         shared.player_vehicle.store(0);
         shared.last_vehicle_lo = 0;
         shared.last_vehicle_hi = 0;
@@ -811,6 +930,9 @@ void apply_settings(std::string_view payload) noexcept
     clamp_number("moving_speed_mps", 0.2, 25.0, 1.0f, g_shared.moving_speed_mps);
     clamp_number("brake_threshold_percent", 0.0, 100.0, 0.01f, g_shared.brake_threshold);
     clamp_number("brake_throttle_percent", 0.0, 100.0, 0.01f, g_shared.brake_throttle_max);
+    std::string_view hud_style;
+    if (vm::jsonlite::get_string(payload, "hud_style", hud_style))
+        g_shared.hud_full.store(hud_style == "full", std::memory_order_relaxed);
 }
 
 void VISE_CALL on_settings(void *, vise_str_view_t, vise_str_view_t payload) noexcept
@@ -919,7 +1041,8 @@ void emit_telemetry(const vm::Snapshot &snapshot, bool valid,
                   "\"engaged\":%d,\"wanted\":%d,\"gears\":%d,\"reverse\":%d,"
                   "\"min\":%d,\"max\":%d,\"first\":%d,\"rpm\":%.0f,"
                   "\"redline\":%.0f,"
-                  "\"ratio\":%.3f,\"speed\":%.2f,\"throttle\":%.2f,\"brake\":%.2f,"
+                  "\"ratio\":%.3f,\"speed\":%.2f,\"fuel\":%.3f,\"engine_health\":%.3f,"
+                  "\"throttle\":%.2f,\"brake\":%.2f,"
                   "\"call_throttle\":%.2f,\"throttle_known\":%s,"
                   "\"refused\":%s,\"reason\":\"%s\"}",
                   g_shared.in_vehicle.load() ? "true" : "false",
@@ -934,6 +1057,8 @@ void emit_telemetry(const vm::Snapshot &snapshot, bool valid,
                   selected, engaged, wanted, gears,
                   reverse, min_gear, max_gear, first, rpm, redline, ratio,
                   static_cast<double>(g_shared.player_speed),
+                  static_cast<double>(g_shared.vehicle_fuel),
+                  static_cast<double>(g_shared.engine_health),
                   static_cast<double>(g_shared.driver_throttle.load()),
                   static_cast<double>(g_shared.driver_brake.load()),
                   static_cast<double>(g_shared.player_throttle.load()),
@@ -1058,6 +1183,12 @@ void VISE_CALL on_tick(void *, double dt_seconds)
     // pause/shop/list/phone screen checks, no raw XInput poll, no snapshot
     // read. Only a 10 Hz telemetry heartbeat (with a low-rate in-vehicle query
     // for the script) and the cheap event/forget handling run here.
+    //
+    // With the 2.0 full gauge active the tick keeps live speed, a read-only
+    // snapshot of the player's exact gearbox (for tach/gear in automatic),
+    // fuel/engine health and the same UI gate running while in a vehicle; on
+    // foot it still only runs the 10 Hz heartbeat. The detour never clamps in
+    // automatic.
     if (shared.selector.mode() != vm::Mode::Manual) {
         if (shared.phone_screen_open.load(std::memory_order_relaxed)) {
             shared.manual_ready.store(false, std::memory_order_release);
@@ -1075,6 +1206,61 @@ void VISE_CALL on_tick(void *, double dt_seconds)
         }
         update_input_suppress(false);
         emit_raw_shift_input(false);
+        const bool full_gauge = shared.hud_full.load(std::memory_order_relaxed);
+        if (full_gauge && shared.in_vehicle.load(std::memory_order_relaxed)) {
+            vise::NativeHandle ped{};
+            bool in_vehicle = false;
+            float speed = 0.0f;
+            if (query_player(ped)) {
+                const bool sitting = query_bool(kIsPedSittingInAnyVehicle, ped);
+                const bool on_foot = query_bool(kIsPedOnFoot, ped);
+                in_vehicle = sitting && !on_foot;
+                if (in_vehicle)
+                    speed = query_speed(ped);
+            }
+            shared.in_vehicle.store(in_vehicle);
+            shared.player_speed = speed;
+            if (in_vehicle != shared.last_reported_in_vehicle) {
+                shared.last_reported_in_vehicle = in_vehicle;
+                shared.since_telemetry = kTelemetryInterval;
+            }
+            update_exact_gearbox(ped, in_vehicle);
+            update_cluster_sensors(shared, ped, in_vehicle, dt_seconds);
+            const bool paused =
+                in_vehicle && g_host.has_natives() && query_bool0(kGetPauseStateFlags);
+            const bool phone_screen_open =
+                in_vehicle && (hud_screen_open(kCellphoneHash) ||
+                               hud_screen_open(kCellphoneCameraHash));
+            const bool phone_active = shared.phone_active.load(std::memory_order_relaxed);
+            const bool weapon_out = shared.weapon_out.load(std::memory_order_relaxed);
+            const bool shop_menu_open = in_vehicle && hud_screen_open(kShopMenuHash);
+            const bool list_menu_open = in_vehicle && ui_list_menu_open();
+            const bool ui_blocked =
+                paused || shared.ui_open.load(std::memory_order_relaxed) || phone_active ||
+                weapon_out || g_host.is_menu_open() || phone_screen_open ||
+                shop_menu_open || list_menu_open;
+            shared.last_ui_blocked = ui_blocked;
+            shared.last_in_vehicle = in_vehicle;
+            shared.last_single_gear = false;
+            shared.last_stock_auto = phone_active || weapon_out;
+            shared.since_telemetry += dt_seconds;
+            if (in_vehicle || shared.since_telemetry >= kTelemetryInterval) {
+                shared.since_telemetry = 0.0;
+                vm::Snapshot snapshot;
+                std::uint32_t snapshot_seq = 0;
+                bool valid = false;
+                const std::uintptr_t exact_now =
+                    shared.exact_gearbox.load(std::memory_order_relaxed);
+                if (in_vehicle && exact_now != 0 &&
+                    shared.snapshot_gearbox.load(std::memory_order_relaxed) == exact_now)
+                    valid = read_snapshot(snapshot, &snapshot_seq) && vm::plausible(snapshot);
+                emit_telemetry(snapshot, valid, vm::ShiftOutcome::None, ui_blocked, false, false);
+            }
+            log_fault_change(shared);
+            return;
+        }
+        if (!full_gauge)
+            reset_cluster_sensors(shared);
         shared.since_telemetry += dt_seconds;
         if (shared.since_telemetry >= kTelemetryInterval) {
             shared.since_telemetry = 0.0;
@@ -1092,6 +1278,10 @@ void VISE_CALL on_tick(void *, double dt_seconds)
             shared.player_speed = speed;
             shared.last_reported_in_vehicle = in_vehicle;
             shared.last_in_vehicle = in_vehicle;
+            if (full_gauge) {
+                update_exact_gearbox(ped, in_vehicle);
+                update_cluster_sensors(shared, ped, in_vehicle, dt_seconds);
+            }
             vm::Snapshot snapshot;
             std::uint32_t snapshot_seq = 0;
             const bool valid = read_snapshot(snapshot, &snapshot_seq) && vm::plausible(snapshot);
@@ -1175,6 +1365,7 @@ void VISE_CALL on_tick(void *, double dt_seconds)
             shared.last_single_gear = false;
             shared.since_telemetry = kTelemetryInterval;
         }
+        reset_cluster_sensors(shared);
         shared.since_telemetry += dt_seconds;
         if (shared.since_telemetry >= kTelemetryInterval) {
             shared.since_telemetry = 0.0;
@@ -1386,8 +1577,14 @@ void VISE_CALL on_tick(void *, double dt_seconds)
         shared.since_telemetry = kTelemetryInterval; // hide/show the HUD at once
     }
 
+    const bool full_gauge = shared.hud_full.load(std::memory_order_relaxed);
+    if (full_gauge)
+        update_cluster_sensors(shared, ped, true, dt_seconds);
+    else
+        reset_cluster_sensors(shared);
+
     shared.since_telemetry += dt_seconds;
-    if (shared.since_telemetry >= kTelemetryInterval) {
+    if (full_gauge || shared.since_telemetry >= kTelemetryInterval) {
         shared.since_telemetry = 0.0;
         emit_telemetry(snapshot, valid, shared.refusal, ui_blocked, single_gear,
                        suppress_shift_buttons);

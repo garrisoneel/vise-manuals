@@ -33,7 +33,10 @@ packages/vise_manuals/
   and corrupts `a7`, which leaves automatic cars stuck at the limiter.
 - In automatic mode, when disabled/faulted off, or while the phone is open / a
   call is active (`phone_active`), the detour calls the original and returns
-  immediately; it does not read or write any gearbox state.
+  immediately; it does not read or write any gearbox state. With the 2.0 full
+  gauge active (`hud_style = "full"`) in automatic, the sole read-only
+  exception is the player's exact linked gearbox: it is snapshotted so the
+  tachometer/gear are live, then the original runs untouched.
 - **Exact vehicle link:** on the script thread, `GET_VEHICLE_PED_IS_USING` gives
   the player's vehicle `scrGuid`; GUID resolver `0x004372D0` gives `CVehicle*`;
   `[CVehicle + 0x9C]` is its ECS handle; the `CVehicleECS_C10` getter RVA
@@ -46,10 +49,12 @@ packages/vise_manuals/
 **Thread rules.** The detour runs on whichever game thread calls the gearbox
 update, outside VISE's fault guard. It therefore:
 
-- reads the gearbox only in manual mode (not in temporary auto: phone/call or
-  weapon out), and writes only `+0xdc`/`+0xd8` around the original call
-  (restoring them afterwards); automatic/disabled/faulted/phone/weapon-out
-  states return the original call immediately without touching gearbox state;
+- reads the gearbox only in manual mode, plus a read-only snapshot of the
+  player's exact linked gearbox in automatic while the full gauge is active
+  (never clamped or written), and writes only `+0xdc`/`+0xd8` around the
+  original call (restoring them afterwards); automatic (without the full
+  gauge)/disabled/faulted/phone/weapon-out states return the original call
+  immediately without touching gearbox state;
   with an exact link every traffic gearbox returns before any read, and on foot
   (no exact link) the detour returns without reading as well; a linked one-gear
   gearbox
@@ -63,11 +68,18 @@ update, outside VISE's fault guard. It therefore:
 
 Everything else — native calls (`PLAYER_PED_ID`,
 `IS_PED_SITTING_IN_ANY_VEHICLE`, `IS_PED_ON_FOOT`, `GET_ENTITY_SPEED`,
-`GET_VEHICLE_PED_IS_USING`, `MISC::_GET_PAUSE_STATE_FLAGS`), the exact link
+`GET_VEHICLE_PED_IS_USING`, `MISC::_GET_PAUSE_STATE_FLAGS`, and for the 2.0
+full gauge at 4 Hz `VEHICLE::_GET_VEHICLE_PETROL_CAPACITY_AND_LEVEL`
+(`0x9D3825FF88C2ACF0`) and `VEHICLE::GET_VEHICLE_ENGINE_HEALTH`
+(`0xBC4DDF7E6F240053`), both VISE-verified natives), the exact link
 resolver/getter (`0x004372D0` / RVA `0x5056860`), logging, telemetry, the event
 bus and the `ui_blocked` gate (`paused || ui_open || phone_active ||
 phone_screen_open || weapon_out || host.is_menu_open() || shop_menu_open ||
 list_menu_open`) — happens in the tick, which VISE runs on the script thread.
+When `hud_style` is `"full"`, the automatic in-vehicle tick also runs the player,
+speed, exact-link, snapshot and UI-gate work so the gauge is live and hides
+behind menus; on foot and with `indicator`/`off` the minimal heartbeat paths are
+kept.
 Only while in a vehicle, direct SEH-guarded reads check:
 - the HUD screen table (`image_base + 0x0999ABD8` manager -> `+0x20` sorted
   16-byte entries / `+0x28` count) for `ShopMenu = 0x4CE02008` and the phone
@@ -137,21 +149,42 @@ the gearbox.
 - One-gear cars (`count - first <= 1`) are treated as automatic: the exact link
   still resolves them, but the detour never clamps, shifts are ignored, stop
   roll-to-first is skipped, B/X are released (`manual_ready` stays false) and
-  telemetry's `single_gear: true` hides the HUD.
+  telemetry's `single_gear: true` hides the compact indicator (the full gauge
+  can still show speed, fuel, engine condition and gear).
 - The menu page is optional: if VISE's `menu_bridge` shared library is missing,
-  the script still works.
-- The HUD runs in `vise.ui.on_hud`, so it never calls a native. It is a compact
-  GTA VI-inspired deep-purple glass card with a pink/lilac accent showing only
-  the selected gear number. It is hidden in automatic, on foot, for one-gear
-  cars (`single_gear`), whenever the shared UI gate is active (`ui_blocked`:
-  pause/map/phone-or-call/weapon-out/VISE menu/shop menu), and while the LB or
-  any-D-pad prompt is latched: after 0.5 s of hold, then until 0.5 s after
-  release (cached on the tick as `prompt_held`, so the card stays up while the
-  prompt opens, the prompt/wheel rows and options are never covered, and the
-  card waits for their close animation); the script also hides it on its own
-  `ui_open` tick state. The input `ui_open` prompt gate follows the same latch,
-  releasing B/X while latched and returning 0.5 s after release. A separate input-debug strip is off by default
-  and can be enabled in the menu.
+  the script still works. Its **HUD: ...** action cycles `hud_style` through
+  `Full gauge -> Gear indicator -> Off`.
+- The HUD runs in `vise.ui.on_hud`, so it never calls a native, and has two
+  draws selected by `Hud.style(settings)`:
+  - **Full gauge** (`hud_style = "full"`, default): `Hud.draw_cluster` draws the
+    round analog tachometer, centre gear disc, MAN/AUTO indicator, pink shift
+    pill, three-digit MPH with dimmed leading zeros, and curved fuel/engine
+    bars with readouts using `vise.ui` rectangles, lines, outlines and fonts.
+    Shown in any vehicle (manual, automatic, one-gear), hidden on foot, behind
+    `ui_blocked`, or by the script's prompt/pause/phone/weapon gate. Fuel and
+    engine condition are plugin telemetry fields (`fuel`, `engine_health`,
+    `--` when unknown); automatic tach/gear comes from the read-only exact
+    gearbox snapshot.
+  - **Gear indicator** (`hud_style = "indicator"`): the compact GTA VI-inspired
+    deep-purple glass card with a pink/lilac accent showing only the selected
+    gear number while driving manual in a car. Hidden in automatic, on foot,
+    for one-gear cars (`single_gear`), and behind the same gates.
+  - **Off**: nothing.
+  In both styles the pink accent is the shift indicator: dim by default, steady
+  normal pink from 500 rpm before redline, flashing normal pink right at
+  redline (100 rpm before; 2.5 Hz; the card border/dial ring never flashes),
+  steady in top gear (selected gear >= `max`). A refused downshift turns the
+  card border/accent or the gauge's gear ring red. The HUD hides whenever the
+  shared UI gate is active (`ui_blocked`: pause/map/phone-or-call/weapon-out/
+  VISE menu/shop/list menu) and while the LB or any-D-pad prompt is latched:
+  after 0.5 s of hold, then until 0.5 s after release (cached on the tick as
+  `prompt_held`, so the HUD stays up while the prompt opens, the prompt/wheel
+  rows and options are never covered, and the HUD waits for their close
+  animation); the script also hides it on its own `ui_open` tick state. With
+  the full gauge on, those script checks run in a vehicle in automatic as well.
+  The input `ui_open` prompt gate follows the same latch, releasing B/X while
+  latched and returning 0.5 s after release. A separate input-debug strip is
+  off by default and can be enabled in the menu.
 - B and X are hidden from the game through VISE's `xinput1_4` proxy exports
   while manual driving is armed (`manual_ready`); the mod reads raw B/X through
   `vise_xinput_get_raw_state`. They are released in pause/phone/call/map/VISE
@@ -202,3 +235,14 @@ VISE Manuals implements the same documented mechanism as an external `.asi`:
 Everything the mod knows about the game comes from the reference's public
 `SPEC.md` plus the exact vehicle/component link documented in
 `docs/current-state.md`; no Manual-6 code is copied.
+
+## Relationship to victory-mods
+
+The 2.0 full gauge's visual design (round dial, tick scale, redline band,
+centre gear ring, MAN/AUTO label, left-side bars and readouts) was inspired by
+the speedometer dial in **Villain-GH/victory-mods** (GPL-3.0). That project is
+a set of patches for different forks of the game layer; VISE Manuals stays a
+VISE framework mod and implements the look independently in Luau with
+`vise.ui` primitives and telemetry. No victory-mods code is copied. Fuel and
+engine health use VISE's own verified 1.0.2.1 natives through the plugin's
+native invoker rather than raw title globals.

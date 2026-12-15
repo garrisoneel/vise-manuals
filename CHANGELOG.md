@@ -1,5 +1,49 @@
 # Changelog
 
+## 2.0.0 (feature branch)
+
+- **Full round HUD gauge (`hud_style = "full"`, new default).** A VISE-native
+  Luau drawing in `hud.luau` (`Hud.draw_cluster`) with the round dial look of
+  Villain-GH/victory-mods' speedometer reference: open arc ring with a redline
+  band derived from the live redline, numbered thousand-RPM ticks with minor
+  ticks, a tapered needle, a centre gear disc (green, red when a downshift is
+  refused), a **MAN** manual indicator light (lit orange in manual, dim
+  **AUTO** in automatic), the shift light as a pink pill using the same
+  near-redline / flash / top-gear logic as the compact card, a large digital
+  three-digit MPH readout with dimmed leading zeros superimposed on the dial,
+  and curved **FUEL** and **ENGINE** condition bars with percentage readouts
+  on the left / below the dial. The gauge is anchored to `hud_corner`, scales
+  with viewport height, and is visible in any vehicle (manual or automatic,
+  including one-gear cars). Unknown fuel/engine values show `--`.
+- **HUD style setting replaces the `hud` toggle.** `hud_style` is `full`,
+  `indicator` (the 1.3.0 compact gear card, manual-only, unchanged) or `off`;
+  the VISE menu action **HUD: ...** cycles `Full gauge -> Gear indicator -> Off`.
+  Saved settings from version < 3 migrate: old `hud: false` becomes
+  `"off"`; `hud: true`/missing follows the new `"full"` default. `hud_corner`
+  still controls the corner for both styles.
+- **Fuel and engine condition from VISE's verified natives.** The native tick
+  samples `VEHICLE::_GET_VEHICLE_PETROL_CAPACITY_AND_LEVEL`
+  (`0x9D3825FF88C2ACF0`, capacity/level out-floats summed across fuel tanks)
+  and `VEHICLE::GET_VEHICLE_ENGINE_HEALTH` (`0xBC4DDF7E6F240053`, normalized
+  0..1 in GTA VI) at 4 Hz while the full gauge is active and the player is in
+  a vehicle, publishing `fuel` and `engine_health` (-1 = unknown) in telemetry.
+- **Live full gauge in automatic without touching the stock transmission.**
+  When `hud_style` is `"full"` and the player is in a vehicle in automatic, the
+  detour reads a read-only snapshot of the player's exact linked gearbox (so
+  the tachometer, redline and engaged gear are live) and still returns the
+  original update untouched — no clamping, no writes, traffic never read. The
+  auto tick runs the same UI gate there (pause, phone screens, weapon out,
+  shop/list menus, VISE menu) and the script runs the prompt/phone/weapon/pause
+  checks while the full gauge is shown; telemetry emits every tick in a vehicle
+  so the needle and MPH are smooth. Indicator/off keep the 1.2/1.3 minimal
+  pass-through path, and disabled/faulted/temporary-auto detours still read
+  nothing.
+- **Tests/docs.** Luau pure suites grew to 59 tests (HUD style/migration, full
+  gauge data helpers, layout and drawing coverage); native host checks remain
+  411 passed, 0 failed. README, PROTOCOL, SPEC, docs/current-state,
+  docs/how-it-works, docs/testing updated; credits note the visual inspiration
+  from Villain-GH/victory-mods (independent implementation, no code copied).
+
 ## 1.3.0
 
 - **Redline shift light and RPM debug line.** Telemetry already carried `rpm`

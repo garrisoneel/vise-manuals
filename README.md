@@ -71,9 +71,10 @@ Only **your** car is touched. Traffic drives as normal.
   resumes in whatever gear the car is currently in (e.g. 1st at a stoplight, 6th
   on the highway), not the old pre-hold selection.
 - **One-gear vehicles behave as automatic.** If a car only has one forward gear
-  (`count - first <= 1`), the mod does not clamp it, hides the gear card,
-  releases B/X back to the game and ignores shifts; the stock transmission just
-  drives it.
+  (`count - first <= 1`), the mod does not clamp it, hides the compact gear
+  card, releases B/X back to the game and ignores shifts; the stock
+  transmission just drives it. (The full gauge still shows speed, fuel, engine
+  condition and the car's gear.)
 - Electric cars and anything without gears are left alone.
 - On foot nothing changes; the mod only acts while you are sitting in a vehicle.
 - Automatic is a pure pass-through: the gearbox hook reads and writes nothing in
@@ -91,13 +92,33 @@ prompt stays active until released for **0.5 s**. Quick taps shorter than 0.5 s
 (including D-pad shift taps with `pad_shift = dpad`) leave B/X and the HUD
 alone. If you prefer the D-pad or keyboard, use the `pad_shift` setting below.
 
-The HUD is a compact GTA VI-inspired dark purple glass card with a pink/lilac
-accent that shows only the selected gear number, and only while driving manual
-in a car. The small pink accent light is the shift indicator: it is dim by
-default, comes on steadily 500 rpm before redline, and flashes right at redline
-(100 rpm before; the card border never flashes; it never flashes in top gear,
-where it stays steady). RPM margins work better than percentages for
-high-revving cars. It is hidden in automatic, on foot, with a weapon out, once **LB** or
+The HUD has three styles, cycled in the menu with **HUD: ...** (default
+**Full gauge**):
+
+- **Full gauge (2.0)** — a round analog tachometer (scale, ticks and redline
+  band built from the live engine redline) with the gear in a centre disc, a
+  digital three-digit MPH readout with dimmed leading zeros superimposed on the
+  lower dial, a **MAN** manual indicator light (orange when manual, dim
+  **AUTO** when automatic), the shift light as a small pink pill under it, and
+  curved bars plus readouts for **FUEL** and **ENGINE** condition on the left /
+  below the dial. It is shown in any vehicle, in manual or automatic, and also
+  in one-gear cars (which still behave as automatic). In automatic the
+  player's exact linked gearbox is read read-only so the tachometer and gear
+  indicator stay live; the detour never clamps or writes anything in automatic.
+  Fuel comes from VISE's verified `VEHICLE::_GET_VEHICLE_PETROL_CAPACITY_AND_LEVEL`
+  native and engine condition from `VEHICLE::GET_VEHICLE_ENGINE_HEALTH`
+  (normalized 0..1 in GTA VI); unknown values show `--`.
+- **Gear indicator** — the original compact GTA VI-inspired dark purple glass
+  card with only the selected gear number, shown only while driving manual in a
+  car.
+- **Off** — no HUD.
+
+In both styles the small pink accent light is the shift indicator: dim by
+default, steady pink 500 rpm before redline, flashing right at redline (100 rpm
+before; the border/ring never flashes; it never flashes in top gear, where it
+stays steady). A refused downshift turns the indicator card's border/accent or
+the full gauge's gear ring red. RPM margins work better than percentages for
+high-revving cars. The HUD hides on foot, with a weapon out, once **LB** or
 **any D-pad direction** has been held for **0.5 s** (whose on-screen button
 prompts/options sit in the same corner), staying hidden until **0.5 s after
 release** so it waits for the game's prompt/wheel rows to finish animating out,
@@ -117,8 +138,8 @@ is a stored setting):
 | `enabled` | on | Master switch for the gearbox hook's effect |
 | `start_manual` | off | Start in manual instead of automatic |
 | `pad_shift` | `b_x` | `b_x`, `dpad` or `none` |
-| `hud` | on | Gear-number card while driving manual (hidden in automatic, on foot and behind game/VISE menus) |
-| `hud_corner` | `br` | `br`, `bl`, `tr`, `tl` |
+| `hud_style` | `full` | `full` (round tach/MPH/gear/MAN/fuel/engine gauge), `indicator` (compact gear card, manual only) or `off`; menu action **HUD: ...** cycles all three |
+| `hud_corner` | `br` | `br`, `bl`, `tr`, `tl` (both HUD styles) |
 | `input_debug` | off | Top-left diagnostic strip for testing (off by default; toggle in the menu) |
 | `roll_speed_mph` | `0.5` | Near-stop roll to 1st speed while braking, mph (0.5..15.0; menu presets) |
 | `moving_speed_mph` | `1.0` | Speed above which the near-stop roll re-arms, mph (1.0..30.0, at least roll + 0.5) |
@@ -129,7 +150,10 @@ The four near-stop tuning values are cycle actions in the VISE menu (click to
 step through presets: `Near-stop roll`, `Re-arm above`, `Roll brake`,
 `Roll max throttle`). They are also plain numbers in the saved settings, so any
 value inside the clamped ranges can be hand-edited. Removed: `stall_idle_percent`
-(old stall-downshift key) is ignored if still present in saved settings.
+(old stall-downshift key) is ignored if still present in saved settings. Saved
+settings from before 2.0 (version < 3) had the boolean `hud` instead of
+`hud_style`: `hud: false` carries over as `hud_style: "off"`, while `hud: true`
+follows the new default (`"full"`).
 
 Legacy/removed: `over_rev` is still accepted in saved settings/native payloads
 for compatibility but ignored; the game's limiter decides. The old `reverse`
@@ -196,15 +220,19 @@ cmake --build native/build-linux && ctest --test-dir native/build-linux --output
 
 ## Status
 
-- **Version 1.3.0.** Redline shift indicator (dim accent normally, steady pink
-  from 500 rpm before redline, flashing only right at redline, steady in top
-  gear) and RPM/redline debug line; one-gear automatic, shop-menu and game
-  list-menu gates (service stations etc.), direct phone-screen detection for
-  text/app opens, braking-only tunable near-stop roll, weapon-out temporary
-  automatic, LB/D-pad prompt timing (0.5 s hold / 0.5 s release linger) and
-  B/X release, and reduced tick/detour overhead in auto and on foot (large FPS
-  improvement in game). In game, the exact player vehicle → gearbox link works
-  and manual gear
+- **Version 2.0.0 (feature branch, not yet released).** Adds the full HUD
+  gauge (round analog tachometer, digital MPH, centre gear, MAN indicator,
+  shift light, fuel level and engine condition) and the three-way `hud_style`
+  setting (full gauge / compact gear indicator / off). The full gauge is live in
+  automatic too via a read-only snapshot of the player's exact gearbox, fuel and
+  engine health come from VISE's verified vehicle natives, and the compact
+  indicator keeps all 1.3.0 behavior (redline shift light, thin-bar UI gates).
+  Builds on 1.3.0: redline shift indicator and RPM/redline debug line; one-gear
+  automatic, shop-menu and game list-menu gates (service stations etc.), direct
+  phone-screen detection for text/app opens, braking-only tunable near-stop
+  roll, weapon-out temporary automatic, LB/D-pad prompt timing (0.5 s hold /
+  0.5 s release linger), and reduced tick/detour overhead in auto and on foot.
+  In game, the exact player vehicle → gearbox link works and manual gear
   holding works through the game's own gearbox update. Automatic, disabled,
   faulted and temporary-auto (phone/call/weapon out) states are a pure
   pass-through, so player and traffic transmissions stay stock. See
@@ -220,12 +248,12 @@ cmake --build native/build-linux && ctest --test-dir native/build-linux --output
   brake/throttle gates, then uses the game's stock brake-to-reverse path;
   phone/call and weapon-out temporarily pass through to stock automatic then
   resume manual in the current gear.
-- One-gear cars are treated as automatic: no clamp, no HUD card, no B/X
-  interception.
-- The Luau pure suites live in `tests/luau/`. The standalone `luau` CLI is not
-  installed on the build machine; the suites were run through VISE's offline
-  Luau host instead (45 passed, 0 failed). Native host checks: 411 passed, 0
-  failed.
+- One-gear cars are treated as automatic: no clamp, no indicator card, no B/X
+  interception; the full gauge can still show speed, fuel, engine condition and
+  gear.
+- The Luau pure suites live in `tests/luau/` (run with `luau run_all.luau` or
+  VISE's offline Luau host): 59 passed, 0 failed. Native host checks: 411
+  passed, 0 failed.
 
 See `SPEC.md` for the mechanism, `docs/current-state.md` for the verified
 current state and `docs/testing.md` for the in-game checklist.
@@ -237,6 +265,14 @@ current state and `docs/testing.md` for the in-game checklist.
   reference this mod implements on VISE. No Manual-6 code is used; this is an
   independent implementation of the same documented behaviour.
 - VIctory and its forks supplied the reverse engineering the reference builds on.
+- The round full-gauge look (dial, tick scale, redline band, centre gear disc,
+  MAN/AUTO label, left-side fuel/condition bars and readouts) was inspired by
+  the speedometer dial in **Villain-GH/victory-mods** (GPL-3.0). It is an
+  independent VISE Luau implementation drawn with `vise.ui` primitives; no
+  victory-mods code is copied or built into this mod.
+- Fuel level and engine condition use VISE's verified GTA VI 1.0.2.1 natives
+  (`VEHICLE::_GET_VEHICLE_PETROL_CAPACITY_AND_LEVEL` and
+  `VEHICLE::GET_VEHICLE_ENGINE_HEALTH`) through the framework's native API.
 - Built on **VISE** (Vice Script Engine): the plugin SDK, the ABI 1.6 function
   hook, the Luau runtime and the menu. See `docs/how-it-works.md`.
 

@@ -85,8 +85,13 @@ For the player's gearbox only, in manual mode:
 
 In automatic mode, when the mod is disabled or faulted off, **or while the phone
 is open / a call is active / a weapon is out**, the detour returns the original
-update immediately without reading or writing any gearbox state. In manual mode
-with an exact link, every non-player gearbox (traffic) returns immediately
+update immediately without reading or writing any gearbox state. The one
+read-only exception is automatic with the 2.0 full gauge active
+(`hud_style = "full"`): the detour reads a snapshot of the player's exact
+linked gearbox once per update and publishes it so the tachometer, redline and
+engaged gear are live, then returns the original update — it never clamps or
+writes anything, and traffic gearboxes still return before any read. In manual
+mode with an exact link, every non-player gearbox (traffic) returns immediately
 before any snapshot read; on foot with no exact link the detour also returns
 before reading. Only the player's gearbox (or the in-vehicle fallback finder)
 reads a snapshot. On foot, in a gearless vehicle, or when the snapshot does not
@@ -241,9 +246,11 @@ the reverse index.
   recognise the player's one-gear car, but the detour never clamps it
   (`!has_single_forward_gear` in the write condition), the tick ignores shifts,
   sets `manual_ready = false`, releases the B/X mask, skips stop roll-to-first,
-  and hides the HUD via `single_gear` in telemetry. The stock transmission drives
-  it; switching back to a multi-gear car resumes normal manual (with the usual
-  car-change reset to first).
+  and reports `single_gear: true` in telemetry, which hides the compact gear
+  indicator. The full gauge style still shows speed, fuel, engine condition and
+  the car's own gear. The stock transmission drives it; switching back to a
+  multi-gear car resumes normal manual (with the usual car-change reset to
+  first).
 
 There is no mod-side over-rev guard: downshifts are always passed to the game's
 own gearbox update and its limiter decides whether the revs are allowed. The
@@ -317,16 +324,16 @@ it back into `ui_open` (which would keep the gate stuck on). Thus a menu or call
 press does not become a shift when it closes. `phone_active` and `weapon_out`
 additionally bypass manual clamping (see above). B/X are only masked while
 `manual_ready` is armed; one-gear cars, mode/car/phone/weapon transitions and
-auto keep them released. Telemetry reports `single_gear: true` so the Luau HUD
-stays hidden for one-gear vehicles.
+auto keep them released. Telemetry reports `single_gear: true`, which hides
+the compact gear indicator for one-gear vehicles (the full gauge stays up).
 
 On the Luau side, holding **LB** or **any D-pad direction** opens the game's
 prompt/wheel rows and option screens, which sit in the bottom corner and use
 B/X. The prompt latches only after the button has been held for
 `PROMPT_HOLD_DELAY = 0.5 s` (so quick taps, including D-pad shift taps with
 `pad_shift = dpad`, leave the HUD and B/X alone). Once latched, `prompt_latched`
-is exposed as `prompt_held` (used by the HUD callback to hide the gear card) and
-folded into `ui_open` so the native side releases the B/X mask via `ui_blocked`,
+is exposed as `prompt_held` (used by the HUD callback to hide either HUD style)
+and folded into `ui_open` so the native side releases the B/X mask via `ui_blocked`,
 while script-side `block_input` drops raw edges and cancels pending taps
 (`Controls:cancel`); closing the prompt does not cause a shift. After release
 the latch stays active for `PROMPT_HOLD_LINGER = 0.5 s` (re-pressing keeps it
@@ -345,18 +352,75 @@ prompt/wheel close animation before returning.
 | `moving_speed_mps` | 0.44704 (1.0 mph) | Re-arm speed; plugin clamps 0.2..25.0 m/s and enforces > roll + 0.05 |
 | `brake_threshold_percent` | 75 | Minimum LT for the near-stop roll; plugin clamps 0..100 → 0..1 (100 = disabled) |
 | `brake_throttle_percent` | 25 | Max RT for the near-stop roll; plugin clamps 0..100 → 0..1 |
+| `hud_style` | `"full"` | `"full"` enables live full-gauge telemetry, the automatic full-gauge tick and 4 Hz fuel/engine-health sampling; `"indicator"`/`"off"` keep the minimal paths |
 
 The old `reverse` setting has been removed; a `reverse` key in old settings or
 payloads is ignored. There is no selectable R gear. The `stall_idle_percent`
 key from the removed stall-downshift experiment is likewise ignored.
 
-Luau saved settings (`vise_manuals.json`): `start_manual`, `pad_shift`, `hud`,
-`hud_corner`, `input_debug`, and the four near-stop tunables stored in
-user-facing units: `roll_speed_mph` (default 0.5, 0.5..15.0),
-`moving_speed_mph` (default 1.0, 1.0..30.0, kept >= roll + 0.5),
+Luau saved settings (`vise_manuals.json`): `start_manual`, `pad_shift`,
+`hud_style` (`"full"` default, or `"indicator"` / `"off"`; version < 3 saved
+`hud: false` migrates to `"off"`), `hud_corner`, `input_debug`, and the four
+near-stop tunables stored in user-facing units: `roll_speed_mph` (default 0.5,
+0.5..15.0), `moving_speed_mph` (default 1.0, 1.0..30.0, kept >= roll + 0.5),
 `brake_threshold_percent` (default 75, 0..100) and `brake_throttle_percent`
-(default 25, 0..100). `Settings.to_native` converts mph to m/s for the payload;
-the VISE menu exposes each tunable as a cycling action stepping through presets
-(`Near-stop roll`, `Re-arm above`, `Roll brake`, `Roll max throttle`). `over_rev`
-is still stored in `vise.storage` and sent to the plugin for compatibility.
-`dry_run` is sent as a one-shot settings event when toggled in the menu.
+(default 25, 0..100). `Settings.to_native` converts mph to m/s for the payload
+and sends `hud_style`; the VISE menu exposes each tunable as a cycling action
+stepping through presets (`Near-stop roll`, `Re-arm above`, `Roll brake`,
+`Roll max throttle`) and **HUD: ...** cycles `Full gauge -> Gear indicator ->
+Off`. `over_rev` is still stored in `vise.storage` and sent to the plugin for
+compatibility. `dry_run` is sent as a one-shot settings event when toggled in
+the menu.
+
+## 2.0 full gauge (HUD style `full`)
+
+The Luau `hud.luau` draws everything with `vise.ui` primitives on the render
+thread (`Hud.draw_cluster`), using `Roboto-Medium.ttf` and no natives:
+
+- Round tachometer: open ring arc from 135° sweeping 270° clockwise; scale built
+  from `telemetry.redline` (`Hud.rpm_scale`: one numbered step per 1000 rpm up
+  to one thousand past the redline, every 2000 rpm numbered above 9000; redline
+  band from `red/1000` of the sweep to the end), minor ticks (5 per step),
+  thousand-rpm labels, thin white needle at `rpm / top`.
+- Centre gear disc: radius 0.2R ring and gear text in green, red when
+  `refused`; manual shows the driver's selected gear (`telemetry.gear`),
+  automatic shows the engaged gear (`telemetry.engaged` / `reverse`) when the
+  snapshot is readable.
+- Manual indicator light: `MAN` in orange when `telemetry.manual` is true,
+  `AUTO` dim otherwise. The compact card's pink shift light is repeated as a
+  small pill under the indicator using the same `near_redline` /
+  `redline_flash` / `shift_light_on` / `in_top_gear` rules (dim, steady 500 rpm
+  before redline, 2.5 Hz flash within 100 rpm, steady in top gear; refused
+  downshift turns it red).
+- Digital MPH: `speed` (m/s) × 2.23693629, rounded to an integer, formatted as
+  three digits (`Hud.speed_text`) with leading zeros dimmed; `MPH` units beside
+  the gear disc.
+- Fuel and engine condition: curved bars round the dial's left side (fuel inner,
+  red→amber→green grad along the track; engine outer, solid green/amber/red by
+  level) plus `FUEL <n>%` and `ENGINE <n>%` readouts under the dial; nil shows
+  `--`. Values come from the plugin's telemetry fields `fuel` and
+  `engine_health` (normalized 0..1; -1 unknown).
+- Geometry scales with `viewport_h / 1080` (clamped 0.5..2.0) and is anchored
+  to `hud_corner` with the same 32-unit margin as the compact card.
+
+Data sources in the native plugin (tick thread only): the tachometer/redline and
+automatic gear come from the existing gearbox snapshot (`rpm`, `redline`,
+`engaged`, `reverse`); speed from the existing `GET_ENTITY_SPEED` query; fuel
+from `VEHICLE::_GET_VEHICLE_PETROL_CAPACITY_AND_LEVEL` (hash
+`0x9D3825FF88C2ACF0`, out-floats `capacity` and `level`, fraction =
+`level / capacity` clamped 0..1); engine condition from
+`VEHICLE::GET_VEHICLE_ENGINE_HEALTH` (hash `0xBC4DDF7E6F240053`, normalized
+0..1 in GTA VI, clamped). Fuel and engine health sample at 4 Hz while
+`hud_style = "full"` and in a vehicle. Telemetry emits every tick in a vehicle
+when `hud_style = "full"` (10 Hz heartbeat otherwise) so the needle and MPH
+move smoothly.
+
+Visibility: the full gauge is visible for any `in_vehicle == true` telemetry
+(manual, automatic, one-gear cars) and hidden when `ui_blocked` is true, on
+foot, and through the script's `ui_open` / prompt-latch gate. In automatic with
+the full gauge on, the script runs the same prompt/phone/weapon/pause checks in
+a vehicle as manual, and the plugin tick runs the pause, phone-screen, shop/list
+menu, VISE-menu and `ui_open`/`weapon_out` checks to populate `ui_blocked`, so
+the gauge hides behind the same menus/calls/prompts as the compact card. The
+indicator and off styles leave the 1.2/1.3 minimal automatic path and 10 Hz
+telemetry untouched.

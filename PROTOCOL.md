@@ -60,7 +60,9 @@ auto-downshift.
   `ui_blocked` gate (releasing B/X back to the game, hiding the HUD). The LB or
   any-D-pad prompt latches after a 0.5 s hold and stays latched until released
   for 0.5 s; quick taps (including D-pad shift taps with `pad_shift = dpad`)
-  never latch.
+  never latch. These checks run while driving manual in a vehicle and, with
+  `hud_style: "full"`, while in a vehicle in automatic as well (so the full
+  gauge hides behind the same gates).
 - `phone_active` is sent on change when `vise.gameui.phone.is_open()` or
   `phone.call_state().is_on_call` changes. On true the native detour bypasses to
   stock automatic and `ui_blocked` releases B/X/hides the HUD; on false the
@@ -84,7 +86,8 @@ auto-downshift.
 ```json
 {"enabled": true, "manual": false, "over_rev": 115,
  "roll_speed_mps": 0.22352, "moving_speed_mps": 0.44704,
- "brake_threshold_percent": 75, "brake_throttle_percent": 25}
+ "brake_threshold_percent": 75, "brake_throttle_percent": 25,
+ "hud_style": "full"}
 {"dry_run": true}
 {"manual": true}
 ```
@@ -99,6 +102,7 @@ auto-downshift.
 | `moving_speed_mps` | number 0.2..25.0 | Re-arm speed in m/s (clamped to > roll + 0.05); Luau sends `moving_speed_mph * 0.44704` |
 | `brake_threshold_percent` | number 0..100 | LT threshold for the near-stop roll (`/100`; 100 disables it) |
 | `brake_throttle_percent` | number 0..100 | Max RT while the near-stop roll can trigger (`/100`) |
+| `hud_style` | string | `"full"`, `"indicator"` or `"off"`. Only `"full"` sets the plugin's `hud_full` flag (live per-tick telemetry and full-gauge tick in automatic, read-only player-gearbox snapshot in automatic, 4 Hz fuel/engine health sampling). Missing key leaves the flag unchanged; the removed `hud` key is never read by the plugin |
 
 The removed `stall_idle_percent` key is ignored if an older payload or saved
 settings file still carries it.
@@ -113,9 +117,14 @@ seconds as a heartbeat.
 ### `vise:manuals.telemetry`
 
 Emitted at **10 Hz**, immediately after a refused shift, and immediately when
-`ui_blocked`, `single_gear`, `masked` or `in_vehicle` changes. In automatic mode
-the heartbeat still runs (with a low-rate in-vehicle query at heartbeat time),
-but the per-tick gearbox/screen/raw checks are skipped.
+`ui_blocked`, `single_gear`, `masked` or `in_vehicle` changes. With
+`hud_style: "full"` the emit rate is **every tick while in a vehicle** (both
+manual and automatic) so the tachometer needle and MPH are smooth; on foot the
+10 Hz heartbeat is kept. In automatic with the full gauge on, the tick runs the
+player/in-vehicle query, speed, exact gearbox link, read-only snapshot, 4 Hz
+fuel/engine health sampling and the UI screen checks; with the indicator, off,
+or on foot it uses the minimal pass-through heartbeat (low-rate in-vehicle query
+at heartbeat time, per-tick gearbox/screen/raw checks skipped).
 
 ```json
 {
@@ -142,6 +151,8 @@ but the per-tick gearbox/screen/raw checks are skipped.
   "redline": 6000.0,
   "ratio": 1.75,
   "speed": 24.6,
+  "fuel": 0.380,
+  "engine_health": 0.960,
   "throttle": 0.34,
   "brake": 0.0,
   "call_throttle": 0.33,
@@ -168,6 +179,8 @@ but the per-tick gearbox/screen/raw checks are skipped.
 | `rpm` / `redline` | From `engine_speed` (stack argument) and `top` (`xmm3`), rad/s → rpm |
 | `ratio` | Ratio of the engaged gear |
 | `speed` | The player's vehicle speed, m/s |
+| `fuel` | Fuel level fraction 0..1 from `VEHICLE::_GET_VEHICLE_PETROL_CAPACITY_AND_LEVEL` (level / summed capacity), sampled at 4 Hz while the full gauge is active in a vehicle; `-1` = unknown/not sampled |
+| `engine_health` | Engine condition fraction 0..1 from `VEHICLE::GET_VEHICLE_ENGINE_HEALTH` (normalized in GTA VI, 1 = undamaged), same 4 Hz sampling; `-1` = unknown/not sampled |
 | `throttle` | Driver/pad RT sent from Luau, 0..1 |
 | `brake` | Driver/pad LT sent from Luau, 0..1 (near-stop roll brake gate) |
 | `call_throttle` | `xmm1` throttle passed into the player's gearbox update (`CT`), 0..1 |
@@ -178,13 +191,17 @@ In automatic mode, while the phone is open / on a call / a weapon is out, or
 when the mod is disabled/faulted off, the detour bypasses all gearbox reads, so
 the snapshot-derived fields keep their previous values; `manual`, `in_vehicle`,
 `enabled`, `ui_blocked`, `weapon_out`, `single_gear`, `throttle` and the mode
-fields still update. During a phone call or with a weapon out `manual` stays
-true conceptually; `ui_blocked` is true and the snapshot updates resume when
-the call ends / weapon is lowered and manual re-arms. For
-a one-gear car in manual, the detour still reads/publishes the snapshot (so
-`single_gear` can be determined) but never clamps it and the tick releases B/X,
-ignores shifts and hides the HUD. Telemetry flushes immediately when
-`ui_blocked` or `single_gear` changes.
+fields still update. Exception: in automatic with `hud_style: "full"` the
+detour reads a read-only snapshot of the player's exact linked gearbox once per
+update (never clamped or written) so the tachometer and engaged gear stay live;
+this is still skipped when disabled/faulted/temporary-auto. During a phone call
+or with a weapon out `manual` stays true conceptually; `ui_blocked` is true and
+the snapshot updates resume when the call ends / weapon is lowered and manual
+re-arms. For a one-gear car in manual, the detour still reads/publishes the
+snapshot (so `single_gear` can be determined) but never clamps it and the tick
+releases B/X, ignores shifts and hides the compact indicator; the full gauge
+still shows in such a car (speed, fuel, engine condition and gear). Telemetry
+flushes immediately when `ui_blocked` or `single_gear` changes.
 
 The script treats `telemetry.ui_blocked` (shop menus, VISE overlay, etc.) as an
 input block for shift detection as well: it drops the raw B/X edge, cancels any
@@ -200,12 +217,16 @@ REFUEL / REPAIR / BACK etc.) or active phone screen sets `ui_blocked` and flushe
 telemetry immediately, just like the HUD ShopMenu screen.
 
 The HUD only reads telemetry; it never calls a native (it runs on the render
-thread). Separately, the Luau HUD callback hides the gear card while LB or any
-D-pad direction is held for 0.5 s (cached from `vise.input.pad_is_down` on the
-tick), and stays hidden until 0.5 s after release so the game's prompt/wheel
-rows and options finish animating out; the same latch also enters the script's
-`ui_open` prompt gate so B/X belong to those options, and returns with it 0.5 s
-after release.
+thread). `Hud.style(settings)` picks the display: `"full"` draws the round
+gauge (`Hud.draw_cluster`) in any vehicle; `"indicator"` draws the compact gear
+card in manual only; `"off"` draws nothing. The Luau HUD callback hides either
+style while LB or any D-pad direction is held for 0.5 s (cached from
+`vise.input.pad_is_down` on the tick), and stays hidden until 0.5 s after
+release so the game's prompt/wheel rows and options finish animating out; the
+same latch also enters the script's `ui_open` prompt gate so B/X belong to
+those options, and returns with it 0.5 s after release. While the full gauge is
+active in automatic, the script runs the prompt/phone/weapon/pause checks in a
+vehicle too (it still skips them on foot and with indicator/off).
 
 ### `vise:manuals.raw_input` — on B/X state changes
 
