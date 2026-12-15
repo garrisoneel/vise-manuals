@@ -1,13 +1,14 @@
 # Current state — working exact gearbox link and manual control
 
-_Release 1.2.1 (verified in game: build 1.0.2.1, VISE 0.5.2 layer; builds on
-the 1.1.0 exact link, manual holding and phone/call resume, and adds one-gear
-automatic, shop-menu and game list-menu gates (service stations), direct
-cellphone-screen detection for text/app phone opens, braking-only tunable
-near-stop roll, weapon-out temporary automatic, LB/any-D-pad prompt latch —
-0.5 s hold to engage, 0.5 s after release to return — and tick/detour overhead
-reductions including the minimal auto/foot paths; the in-game FPS improvement
-was confirmed)._
+_Release 1.3.0 (verified in game: build 1.0.2.1, VISE 0.5.2 layer; builds on
+the 1.1.0 exact link, manual holding and phone/call resume, and adds the
+redline shift indicator and RPM/redline debug line, one-gear automatic,
+shop-menu and game list-menu gates (service stations), direct cellphone-screen
+detection for text/app phone opens, braking-only tunable near-stop roll,
+weapon-out temporary automatic, LB/any-D-pad prompt latch — 0.5 s hold to
+engage, 0.5 s after release to return — and tick/detour overhead reductions
+including the minimal auto/foot paths; the in-game FPS improvement was
+confirmed)._
 
 Release source `.asi` SHA-256 (also the installed layer hash):
 `D5E7A279BF8ACDB4D029F95194F3F59B62571B5741154075FDEEC5D1BFB399A5`
@@ -100,7 +101,15 @@ pass-through.
   menu, map, phone/call, VISE overlay menu, shop menus). In manual driving it is
   a compact GTA VI-inspired
   deep-purple glass card with a pink/lilac accent showing only the selected gear
-  number. Input debugging is a menu toggle, off by default. The gear number uses
+  number. The small pink accent is the shift indicator: dim by default, steady
+  normal pink from 500 rpm before redline, and flashing normal pink right at
+  redline (100 rpm before; 2.5 Hz; only the accent changes, never the card
+  border). In top gear (selected gear >= `max`) it never flashes, staying
+  steadily on near the redline. Absolute RPM margins are used instead of percentages so
+  high-revving cars do not light up too early; `rpm`/`redline` come from the
+  gearbox update args. Input debugging is a menu toggle, off by default, and
+  now includes a sixth line
+  `RPM <rpm> / <redline> (<percent>%) SHIFT=N/ON/FLASH`. The gear number uses
   the bundled `Roboto-Medium.ttf` (falls back to the overlay font if
   unavailable).
 - **Performance / tick cost:** in manual with an exact link, the detour returns
@@ -252,4 +261,4 @@ gear at the redline. The signature above fixes that; `CT` in telemetry is now
 - Adding more gear info to the HUD later if wanted.
 - Luau test suites live in `tests/luau/`. The standalone `luau` CLI is not
   installed on the build machine; running them through VISE's offline Luau host
-  gives 42 passed, 0 failed. Native checks currently: 411 passed, 0 failed.
+  gives 45 passed, 0 failed. Native checks currently: 411 passed, 0 failed.

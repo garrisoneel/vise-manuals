@@ -15,11 +15,21 @@ local ACCENT_W = 26
 local ACCENT_H = 3
 local GEAR_FONT_PATH = "@/assets/Roboto-Medium.ttf"
 local GEAR_FONT_SIZE = 46
+local SHIFT_LIGHT_ON_RPM = 500         -- steady at redline - 500 rpm
+local SHIFT_LIGHT_FLASH_RPM = 100      -- flash right at the redline (-100 rpm)
+local SHIFT_LIGHT_BLINK_PERIOD = 0.4
+local SHIFT_LIGHT_BLINK_ON = 0.2
+local ACCENT_NORMAL = { 0.96, 0.58, 0.86, 0.98 }
+local ACCENT_DIM = { 0.42, 0.34, 0.48, 0.38 }
 
 Hud.MARGIN = MARGIN
 Hud.PANEL_W = PANEL_W
 Hud.PANEL_H = PANEL_H
 Hud.RADIUS = RADIUS
+Hud.SHIFT_LIGHT_ON_RPM = SHIFT_LIGHT_ON_RPM
+Hud.SHIFT_LIGHT_FLASH_RPM = SHIFT_LIGHT_FLASH_RPM
+Hud.SHIFT_LIGHT_BLINK_PERIOD = SHIFT_LIGHT_BLINK_PERIOD
+Hud.SHIFT_LIGHT_BLINK_ON = SHIFT_LIGHT_BLINK_ON
 
 -- Reverse is "R" when the car has a reverse index.
 function Hud.index_text(gear, reverse)
@@ -39,6 +49,67 @@ function Hud.gear_text(telemetry)
         return "--"
     end
     return Hud.index_text(telemetry.gear, telemetry.reverse)
+end
+
+local function redline_within(telemetry, margin_rpm)
+    if type(telemetry) ~= "table" or telemetry.readable ~= true then
+        return false
+    end
+    local rpm = tonumber(telemetry.rpm)
+    local redline = tonumber(telemetry.redline)
+    if not rpm or not redline or redline <= 0 or rpm <= 0 then
+        return false
+    end
+    if rpm ~= rpm or redline ~= redline then
+        return false
+    end
+    return rpm >= redline - margin_rpm
+end
+
+-- True when the selected gear is already the highest allowed gear (there is no
+-- gear to shift up into, so the shift light stays steady instead of flashing).
+function Hud.in_top_gear(telemetry)
+    if type(telemetry) ~= "table" then
+        return false
+    end
+    local gear = tonumber(telemetry.gear)
+    local max = tonumber(telemetry.max)
+    if not gear or not max or max < 0 then
+        return false
+    end
+    return gear >= max
+end
+
+-- Absolute RPM margins work better than a percentage for high-revving cars:
+-- the indicator comes on 500 rpm before redline and flashes right at redline
+-- (100 rpm before, about 1% on most cars).
+-- Both values come from the gearbox update (rpm / redline in telemetry).
+function Hud.near_redline(telemetry)
+    return redline_within(telemetry, SHIFT_LIGHT_ON_RPM)
+end
+
+function Hud.redline_flash(telemetry)
+    if Hud.in_top_gear(telemetry) then
+        return false
+    end
+    return redline_within(telemetry, SHIFT_LIGHT_FLASH_RPM)
+end
+
+-- Blink phase for the shift light: before the flash margin it is steadily on;
+-- right at redline it toggles every 0.2 s (2.5 Hz). Without a clock value the
+-- light is treated as on (steady warning).
+function Hud.shift_light_on(telemetry, clock)
+    if not Hud.near_redline(telemetry) then
+        return false
+    end
+    if not Hud.redline_flash(telemetry) then
+        return true
+    end
+    if type(clock) ~= "number" or clock ~= clock then
+        return true
+    end
+    local phase = clock % SHIFT_LIGHT_BLINK_PERIOD
+    return phase < SHIFT_LIGHT_BLINK_ON
 end
 
 -- Only shown while driving manual in a car (and when the display is enabled).
@@ -132,7 +203,18 @@ function Hud.input_debug_lines(debug, telemetry)
         yes_no(telemetry.in_vehicle), tonumber(debug.rt) or 0.0,
         tonumber(telemetry.call_throttle) or 0.0, yes_no(telemetry.throttle_known),
         tostring(debug.last or "-"))
-    return { header, buttons, gear, raw, car }
+    local pct = "-"
+    if type(telemetry.rpm) == "number" and type(telemetry.redline) == "number"
+        and telemetry.redline > 0 then
+        pct = string.format("%d%%", math.floor(telemetry.rpm / telemetry.redline * 100 + 0.5))
+    end
+    local shift = "N"
+    if Hud.near_redline(telemetry) then
+        shift = Hud.redline_flash(telemetry) and "FLASH" or "ON"
+    end
+    local rpm_line = string.format("RPM %s / %s (%s) SHIFT=%s",
+        number_text(telemetry.rpm), number_text(telemetry.redline), pct, shift)
+    return { header, buttons, gear, raw, car, rpm_line }
 end
 
 local cached_font = nil
@@ -174,7 +256,7 @@ local function measure(ui, text, font)
     return width, height
 end
 
-function Hud.draw(ui, telemetry, settings, viewport_w, viewport_h)
+function Hud.draw(ui, telemetry, settings, viewport_w, viewport_h, clock)
     if not ui or viewport_w <= 0 or viewport_h <= 0 then
         return
     end
@@ -185,6 +267,8 @@ function Hud.draw(ui, telemetry, settings, viewport_w, viewport_h)
     local corner = settings and settings.hud_corner or "br"
     local x, y = Hud.panel_rect(corner, viewport_w, viewport_h)
     local refused = telemetry.refused == true
+    local near_redline = Hud.near_redline(telemetry)
+    local light_on = Hud.shift_light_on(telemetry, clock)
     local text = Hud.gear_text(telemetry)
 
     -- Soft deep-purple shadow, dark purple glass card, pink-tinted border.
@@ -196,13 +280,20 @@ function Hud.draw(ui, telemetry, settings, viewport_w, viewport_h)
         ui.draw_rect_outline(x, y, PANEL_W, PANEL_H, 0.96, 0.70, 0.92, 0.22, RADIUS, 1.2)
     end
 
-    -- A small pink/lilac accent at the top, matching the VI palette.
+    -- A small pink/lilac accent at the top, matching the VI palette. It is the
+    -- shift indicator: dim by default, steady normal pink from 500 rpm before
+    -- redline, then flashing normal pink right at redline. The card border
+    -- never blinks.
     local ax = x + (PANEL_W - ACCENT_W) / 2
     local ay = y + 13
     if refused then
         ui.draw_rect(ax, ay, ACCENT_W, ACCENT_H, 1.0, 0.24, 0.20, 0.95, 2)
+    elseif near_redline and light_on then
+        ui.draw_rect(ax, ay, ACCENT_W, ACCENT_H, ACCENT_NORMAL[1], ACCENT_NORMAL[2],
+            ACCENT_NORMAL[3], ACCENT_NORMAL[4], 2)
     else
-        ui.draw_rect(ax, ay, ACCENT_W, ACCENT_H, 0.96, 0.58, 0.86, 0.98, 2)
+        ui.draw_rect(ax, ay, ACCENT_W, ACCENT_H, ACCENT_DIM[1], ACCENT_DIM[2],
+            ACCENT_DIM[3], ACCENT_DIM[4], 2)
     end
 
     -- The gear number, large and centred, in a soft pink-white.
@@ -228,7 +319,7 @@ function Hud.draw_input_debug(ui, debug, telemetry, viewport_w, viewport_h)
         return
     end
     local lines = Hud.input_debug_lines(debug, telemetry)
-    local width, height = 420, 116
+    local width, height = 420, 138
     local x, y = MARGIN, MARGIN
     ui.draw_rect(x, y, width, height, 0.05, 0.05, 0.06, 0.82, 6)
     ui.draw_rect_outline(x, y, width, height, 1.0, 1.0, 1.0, 0.12, 6, 1.0)
@@ -253,6 +344,10 @@ function Hud.draw_input_debug(ui, debug, telemetry, viewport_w, viewport_h)
     ui.draw_text(x + 10, y + 49, lines[3], gear[1], gear[2], gear[3], 1.0)
     ui.draw_text(x + 10, y + 70, lines[4], 0.70, 0.73, 0.78, 1.0)
     ui.draw_text(x + 10, y + 91, lines[5], gear[1], gear[2], gear[3], 1.0)
+    local near = Hud.near_redline(telemetry)
+    local shift_colour = near and { 1.0, 0.42, 0.76 } or { 0.70, 0.73, 0.78 }
+    ui.draw_text(x + 10, y + 112, lines[6], shift_colour[1], shift_colour[2],
+        shift_colour[3], 1.0)
 end
 
 return Hud

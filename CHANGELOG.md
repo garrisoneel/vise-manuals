@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.3.0
+
+- **Redline shift light and RPM debug line.** Telemetry already carried `rpm`
+  and `redline` from the gearbox update (`engine_speed` stack arg and `top`
+  `xmm3`, converted rad/s → rpm). The HUD's small pink accent is now the shift
+  indicator: dim by default, steadily normal pink from 500 rpm before redline
+  (`SHIFT_LIGHT_ON_RPM = 500`), then flashing normal pink right at redline
+  (`SHIFT_LIGHT_FLASH_RPM = 100`, about 1%) at 2.5 Hz (0.2 s on/off); in the top
+  gear it stays steadily on instead of flashing. Absolute RPM margins avoid the
+  10%-of-redline problem on high-revving cars. Only the accent changes; the card
+  border never flashes. The input-debug strip now
+  shows `RPM <rpm> / <redline> (<percent>%) SHIFT=N/ON/FLASH` as a sixth line
+  and the debug box is slightly taller.
+
 ## 1.2.1
 
 - **Further idle/auto/foot tick trimming.** Automatic-mode ticks now take a

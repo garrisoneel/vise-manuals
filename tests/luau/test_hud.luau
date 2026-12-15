@@ -114,6 +114,7 @@ H.test("input debug shows buttons, mode and gearbox state", function()
         engaged = 1,
         wanted = 1,
         valid = true,
+        readable = true,
         identified = true,
         enabled = true,
         dry_run = false,
@@ -124,12 +125,15 @@ H.test("input debug shows buttons, mode and gearbox state", function()
         reverse = 0,
         call_throttle = 0.33,
         throttle_known = true,
+        rpm = 3210,
+        redline = 6000,
     })
     H.eq(lines[1], "IN pad=Y scr=A plg=M map=b_x evt=Y ui=N")
     H.eq(lines[2], "B:DT X:-- PU:T PD:- DU:- DD:- M:-")
     H.eq(lines[3], "G sel=1 eng=1 want=1 v=Y id=Y en=Y dry=N")
     H.eq(lines[4], "R min=0 max=6 first=1 rev=0 ref=-")
     H.eq(lines[5], "CAR=Y RT=0.34 CT=0.33 KN=Y last=UP")
+    H.eq(lines[6], "RPM 3210 / 6000 (54%) SHIFT=N")
 end)
 
 H.test("input debug survives missing telemetry", function()
@@ -138,6 +142,92 @@ H.test("input debug survives missing telemetry", function()
     H.eq(lines[3], "G sel=- eng=- want=- v=? id=? en=? dry=?")
     H.eq(lines[4], "R min=- max=- first=- rev=- ref=-")
     H.eq(lines[5], "CAR=? RT=0.00 CT=0.00 KN=? last=-")
+    H.eq(lines[6], "RPM - / - (-) SHIFT=N")
+end)
+
+H.test("near redline triggers 500 rpm before the redline", function()
+    H.ok(Hud.near_redline({ readable = true, rpm = 6500, redline = 7000 }))
+    H.ok(Hud.near_redline({ readable = true, rpm = 7000, redline = 7000 }))
+    H.not_ok(Hud.near_redline({ readable = true, rpm = 6499, redline = 7000 }))
+    H.ok(Hud.near_redline({ readable = true, rpm = 8500, redline = 9000 }))
+    H.not_ok(Hud.near_redline({ readable = true, rpm = 8499, redline = 9000 }))
+    H.not_ok(Hud.near_redline({ readable = true, rpm = 6500, redline = 0 }))
+    H.not_ok(Hud.near_redline({ readable = false, rpm = 7000, redline = 7000 }))
+    H.not_ok(Hud.near_redline({ readable = true, rpm = 0 / 0, redline = 7000 }))
+    H.not_ok(Hud.near_redline(nil))
+end)
+
+H.test("shift light is steady at 500 rpm and flashes right at redline", function()
+    local steady = { readable = true, rpm = 6600, redline = 7000 }
+    H.ok(Hud.shift_light_on(steady, 0.0))
+    H.ok(Hud.shift_light_on(steady, 0.25))
+    H.ok(Hud.shift_light_on(steady, nil))
+
+    H.ok(Hud.redline_flash({ readable = true, rpm = 6900, redline = 7000 }))
+    H.not_ok(Hud.redline_flash(steady))
+    H.not_ok(Hud.redline_flash({ readable = true, rpm = 6899, redline = 7000 }))
+
+    -- Never flash in the top gear: stay steady on near the redline instead.
+    local top = { readable = true, rpm = 6950, redline = 7000, gear = 6, max = 6 }
+    H.ok(Hud.in_top_gear(top))
+    H.not_ok(Hud.redline_flash(top))
+    H.ok(Hud.shift_light_on(top, 0.0))
+    H.ok(Hud.shift_light_on(top, 0.25))
+    H.ok(Hud.near_redline(top))
+    H.not_ok(Hud.in_top_gear({ gear = 5, max = 6 }))
+    H.not_ok(Hud.in_top_gear({ gear = 3 }))
+
+    local flashing = { readable = true, rpm = 6950, redline = 7000 }
+    H.ok(Hud.shift_light_on(flashing, 0.0))
+    H.ok(Hud.shift_light_on(flashing, 0.19))
+    H.not_ok(Hud.shift_light_on(flashing, 0.2))
+    H.not_ok(Hud.shift_light_on(flashing, 0.39))
+    H.ok(Hud.shift_light_on(flashing, 0.4))
+    H.ok(Hud.shift_light_on(flashing, nil)) -- steady warning without a clock
+    H.not_ok(Hud.shift_light_on({ readable = true, rpm = 5000, redline = 7000 }, 0.0))
+end)
+
+H.test("only the pink accent changes for the shift light", function()
+    local alpha = 0
+    local border_alpha = 0
+    local ui = {
+        draw_rect = function(_, _, w, _, _, _, _, a)
+            if w == 26 then
+                alpha = a
+            end
+        end,
+        draw_rect_outline = function(_, _, _, _, _, _, _, a)
+            border_alpha = a
+        end,
+        draw_text = function() end,
+        measure_text = function() return 10, 40 end,
+        load_font = function() return 1 end,
+    }
+    local telemetry = {
+        in_vehicle = true,
+        manual = true,
+        gear = 3,
+        reverse = 0,
+        readable = true,
+        rpm = 6950,
+        redline = 7000,
+        gear = 3,
+        max = 6,
+    }
+    Hud.draw(ui, telemetry, { hud = true }, 1920, 1080, 0.05)
+    H.ok(alpha > 0.9, "bright accent during the flash")
+    H.ok(border_alpha < 0.3, "border does not flash")
+    Hud.draw(ui, telemetry, { hud = true }, 1920, 1080, 0.25)
+    H.ok(alpha < 0.5, "dim accent between flashes")
+    H.ok(border_alpha < 0.3, "border stays steady between flashes")
+
+    telemetry.rpm = 6600 -- steady on, no flash yet
+    Hud.draw(ui, telemetry, { hud = true }, 1920, 1080, 0.25)
+    H.ok(alpha > 0.9, "steady accent from 500 rpm before redline")
+
+    telemetry.rpm = 6400 -- below the shift light
+    Hud.draw(ui, telemetry, { hud = true }, 1920, 1080, 0.25)
+    H.ok(alpha < 0.5, "dim accent below the on margin")
 end)
 
 return true

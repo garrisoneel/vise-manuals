@@ -588,6 +588,6 @@ if vise.ui and type(vise.ui.on_hud) == "function" then
         if not show_gear then
             return
         end
-        Hud.draw(vise.ui, telemetry, settings, width, height)
+        Hud.draw(vise.ui, telemetry, settings, width, height, clock)
     end)
 end

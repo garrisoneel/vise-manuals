@@ -93,7 +93,11 @@ alone. If you prefer the D-pad or keyboard, use the `pad_shift` setting below.
 
 The HUD is a compact GTA VI-inspired dark purple glass card with a pink/lilac
 accent that shows only the selected gear number, and only while driving manual
-in a car. It is hidden in automatic, on foot, with a weapon out, once **LB** or
+in a car. The small pink accent light is the shift indicator: it is dim by
+default, comes on steadily 500 rpm before redline, and flashes right at redline
+(100 rpm before; the card border never flashes; it never flashes in top gear,
+where it stays steady). RPM margins work better than percentages for
+high-revving cars. It is hidden in automatic, on foot, with a weapon out, once **LB** or
 **any D-pad direction** has been held for **0.5 s** (whose on-screen button
 prompts/options sit in the same corner), staying hidden until **0.5 s after
 release** so it waits for the game's prompt/wheel rows to finish animating out,
@@ -192,11 +196,13 @@ cmake --build native/build-linux && ctest --test-dir native/build-linux --output
 
 ## Status
 
-- **Version 1.2.1.** One-gear automatic, shop-menu and game list-menu gates
-  (service stations etc.), direct phone-screen detection for text/app opens,
-  braking-only tunable near-stop roll, weapon-out temporary automatic,
-  LB/D-pad prompt timing (0.5 s hold / 0.5 s release linger) and B/X release,
-  and further reduced tick/detour overhead in auto and on foot (large FPS
+- **Version 1.3.0.** Redline shift indicator (dim accent normally, steady pink
+  from 500 rpm before redline, flashing only right at redline, steady in top
+  gear) and RPM/redline debug line; one-gear automatic, shop-menu and game
+  list-menu gates (service stations etc.), direct phone-screen detection for
+  text/app opens, braking-only tunable near-stop roll, weapon-out temporary
+  automatic, LB/D-pad prompt timing (0.5 s hold / 0.5 s release linger) and
+  B/X release, and reduced tick/detour overhead in auto and on foot (large FPS
   improvement in game). In game, the exact player vehicle → gearbox link works
   and manual gear
   holding works through the game's own gearbox update. Automatic, disabled,
@@ -218,7 +224,7 @@ cmake --build native/build-linux && ctest --test-dir native/build-linux --output
   interception.
 - The Luau pure suites live in `tests/luau/`. The standalone `luau` CLI is not
   installed on the build machine; the suites were run through VISE's offline
-  Luau host instead (42 passed, 0 failed). Native host checks: 411 passed, 0
+  Luau host instead (45 passed, 0 failed). Native host checks: 411 passed, 0
   failed.
 
 See `SPEC.md` for the mechanism, `docs/current-state.md` for the verified

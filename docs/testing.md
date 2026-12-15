@@ -13,7 +13,7 @@ cd tests/luau && luau run_all.luau
 # or: ./tools/check-luau.sh
 # Without the CLI, the suites can also be loaded through VISE's
 # `vise-offline-demo.exe --watch <dir>` (copies of the suites under lib/,
-# requiring the pure modules by name); current result: 42 passed, 0 failed.
+# requiring the pure modules by name); current result: 45 passed, 0 failed.
 ```
 
 ```powershell
@@ -193,7 +193,12 @@ Checks, in order of importance:
     animating out), then the card returns and B/X driving input resumes; no
     gear shift should happen from the prompt press/release. Re-pressing during
     that 0.5 s keeps the prompt active. `Input debug` (menu toggle, off by default)
-    shows the diagnostic strip when needed (`CT` should track `RT`).
+    shows the diagnostic strip when needed (`CT` should track `RT`) and includes
+    `RPM xxxx / yyyy (zz%) SHIFT=N/ON/FLASH`. The accent light should be dim
+    normally, steady pink from 500 rpm before redline, and flash right at redline
+    (100 rpm before); in top gear it should stay steady instead of flashing, and
+    the card border should not flash. Absolute RPM margins are deliberate — the
+    same percentage would fire much too early on high-revving cars.
 18. **FPS sanity check.** Compare standing on foot in auto, manual, and with
     the `vise_manuals` package removed/disabled (still running VISE). On foot in
     manual the detour now returns every traffic gearbox before reading memory
