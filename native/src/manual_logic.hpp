@@ -184,8 +184,7 @@ enum class Mode : int { Auto = 0, Manual = 1 };
 enum class ShiftOutcome {
     None = 0,
     Ok,
-    RefusedTop,
-    RefusedLimit,
+    RefusedTop, // upshift requested at the top allowed gear (only refusal)
 };
 
 struct ShiftResult {
@@ -278,18 +277,16 @@ class Selector {
 
         // Reverse is never selected by the mod: the game's own path (stop in 1st
         // and hold LT) stays in charge, so a downshift at the lowest forward gear
-        // is not an error and does nothing.
+        // is not an error and does nothing. `low` is already clamped to
+        // [min_gear, max_gear], so any downshift above it lands inside the
+        // allowed range: the only shift the mod ever refuses is an upshift at
+        // the top allowed gear.
         if (selected_ <= low) {
             result.outcome = ShiftOutcome::None;
             return result;
         }
 
-        const int target = selected_ - 1;
-        if (target < s.min_gear) {
-            result.outcome = ShiftOutcome::RefusedLimit;
-            return result;
-        }
-        selected_ = target;
+        selected_ = selected_ - 1;
         result.changed = true;
         result.gear = selected_;
         result.outcome = ShiftOutcome::Ok;

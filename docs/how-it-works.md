@@ -75,7 +75,10 @@ full gauge at 4 Hz `VEHICLE::_GET_VEHICLE_PETROL_CAPACITY_AND_LEVEL`
 resolver/getter (`0x004372D0` / RVA `0x5056860`), logging, telemetry, the event
 bus and the `ui_blocked` gate (`paused || ui_open || phone_active ||
 phone_screen_open || weapon_out || host.is_menu_open() || shop_menu_open ||
-list_menu_open`) — happens in the tick, which VISE runs on the script thread.
+list_menu_open`, where `paused` is `game_paused_now()`: the pause-state native
+OR the game's out-of-play flags OR the visible `PauseMenu`/`QuickSelect` HUD
+screens, read every tick without calling the game) — happens in the tick, which
+VISE runs on the script thread.
 When `hud_style` is `"full"`, the automatic in-vehicle tick also runs the player,
 speed, exact-link, snapshot and UI-gate work so the gauge is live and hides
 behind menus; on foot and with `indicator`/`off` the minimal heartbeat paths are
@@ -124,8 +127,10 @@ the gearbox.
   bridge polls at 10 Hz instead of every tick.
 - On a mode change it sends settings; the native side ignores heartbeat repeats,
   resets selection on the real switch, and waits for a snapshot from the target
-  car's gearbox before applying manual. Changing cars in manual clears the old
-  selection and starts the new car from its lowest forward gear once its own
+  car's gearbox before applying manual. Entering manual from automatic adopts
+  the gear that is in the box (lowest forward if in reverse) — the freshly
+  linked gearbox is not treated as a new car. Changing cars in manual clears the
+  old selection and starts the new car from its lowest forward gear once its own
   snapshot arrives.
 - The script checks `vise.gameui.phone.is_open()` and
   `call_state().is_on_call` each tick, reporting `phone_active` to the native
@@ -172,14 +177,18 @@ the gearbox.
     link/UI reads throttled (4 Hz / 10 Hz) and the script's automatic
     phone/weapon/pause native queries at 10 Hz (manual unchanged).
   - **Gear indicator** (`hud_style = "indicator"`): the pre-2.0 compact GTA
-    VI-inspired deep-purple glass card with a steady muted pink/lilac accent
-    showing only the selected gear number while driving manual in a car.
-    Hidden in automatic, on foot, for one-gear cars (`single_gear`), and behind
-    the same gates.
+    VI-inspired deep-purple glass card showing only the selected gear number
+    while driving manual in a car, with the restored 1.3.0 pink shift-light
+    accent (dim normally, steady from 500 rpm before redline, flashing 0.2 s
+    on / off within 100 rpm of redline, steady in the top gear; border and gear
+    number never blink). Hidden in automatic, on foot, for one-gear cars
+    (`single_gear`), and behind the same gates.
   - **Off**: nothing.
-  There is no shift light (removed in 2.0; the tachometer shows the revs). A
-  refused downshift turns the card border/accent/gear or the gauge's gear ring
-  soft coral-red. The HUD hides whenever the shared UI gate is active
+  The full gauge has no shift light (its pink pill was removed in 2.0; the
+  tachometer's needle and redline band show the revs). A
+  refused shift — an upshift at the top allowed gear, the only refusal the mod
+  makes — turns the card border/accent/gear or the gauge's gear ring soft
+  coral-red. The HUD hides whenever the shared UI gate is active
   (`ui_blocked`: pause/map/phone-or-call/weapon-out/VISE menu/shop/list menu)
   and while the LB or any-D-pad prompt is latched: after 0.5 s of hold, then
   until 0.5 s after release (cached on the tick as `prompt_held`, so the HUD
@@ -191,9 +200,13 @@ the gearbox.
   the same latch, releasing B/X while latched and returning 0.5 s after release.
   A separate input-debug strip is off by default and can be enabled in the
   menu.
-- B and X are hidden from the game through VISE's `xinput1_4` proxy exports
-  while manual driving is armed (`manual_ready`); the mod reads raw B/X through
-  `vise_xinput_get_raw_state`. They are released in pause/phone/call/map/VISE
+- With `pad_shift = b_x` (the default), B and X are hidden from the game
+  through VISE's `xinput1_4` proxy exports while manual driving is armed
+  (`manual_ready`); the mod reads raw B/X through `vise_xinput_get_raw_state`.
+  With `pad_shift = dpad` or `none` the plugin leaves B/X to the game (its
+  `pad_shift_bx` flag is false) and the script reads B/X from the normal pad
+  API, so the B+X mode combo keeps working in every mapping. B/X are released
+  in pause/phone/call/map/VISE
   menus, shop menus, and while the LB or any-D-pad prompt latch is active
   (`ui_open`: latches after 0.5 s of hold, stays active until 0.5 s after
   release; quick taps, including `pad_shift = dpad` shift taps, never latch),
@@ -202,7 +215,10 @@ the gearbox.
   telemetry `ui_blocked` as an input block too (drops raw edges, calls
   `Controls:cancel`, hides the card) without echoing it back into `ui_open`, so
   shop/VISE-menu/prompt pad input is never consumed as a shift and the gate
-  cannot stick on.
+  cannot stick on. While that input gate is closed, the script keeps the
+  keyboard `M` mode toggle live (no game menu uses it) so manual can still be
+  requested and is armed as soon as the gate clears; telemetry `phone_active`
+  and `phone_screen` expose the two halves of the phone gate for diagnosis.
 
 ## Two release shapes
 
@@ -233,9 +249,9 @@ VISE Manuals implements the same documented mechanism as an external `.asi`:
 - same function, same fields, same "clamp for one update" trick;
 - the player's gearbox is linked exactly from the player's own vehicle rather
   than matched by throttle;
-- input comes from VISE's pad API instead of the layer, and B/X are hidden from
-  the game while manual driving through VISE's xinput bridge (`dpad` and `none`
-  mappings remain available);
+- input comes from VISE's pad API instead of the layer, and with the default
+  `pad_shift = b_x` B/X are hidden from the game while manual driving through
+  VISE's xinput bridge (`dpad` and `none` leave B/X with the game);
 - no clutch, by choice.
 
 Everything the mod knows about the game comes from the reference's public

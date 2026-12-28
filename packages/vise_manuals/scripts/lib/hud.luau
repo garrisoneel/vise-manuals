@@ -8,7 +8,9 @@
 --               engine-condition bars with background chips. Shown in any
 --               vehicle (manual or automatic).
 --   "indicator" GTA VI-inspired compact deep-purple glass card with one large
---               gear number, manual-only.
+--               gear number and the pink shift-light accent (dim normally,
+--               steady 500 rpm before redline, flashing at redline, steady in
+--               top gear), manual-only.
 --   "off"       Nothing.
 --
 -- The full gauge's visual design follows the victory-mods dial reference,
@@ -24,7 +26,12 @@ local ACCENT_W = 26
 local ACCENT_H = 3
 local GEAR_FONT_PATH = "@/assets/Roboto-Medium.ttf"
 local GEAR_FONT_SIZE = 46
+local SHIFT_LIGHT_ON_RPM = 500         -- steady at redline - 500 rpm
+local SHIFT_LIGHT_FLASH_RPM = 100      -- flash right at the redline (-100 rpm)
+local SHIFT_LIGHT_BLINK_PERIOD = 0.4
+local SHIFT_LIGHT_BLINK_ON = 0.2
 local ACCENT_NORMAL = { 0.88, 0.62, 0.80, 0.96 }
+local ACCENT_DIM = { 0.42, 0.34, 0.48, 0.38 }
 local ACCENT_REFUSED = { 0.86, 0.40, 0.36, 0.92 }
 
 -- Full gauge (2.0). Base sizes are for a 1080p viewport and scale with
@@ -68,6 +75,10 @@ Hud.PANEL_W = PANEL_W
 Hud.PANEL_H = PANEL_H
 Hud.RADIUS = RADIUS
 Hud.MPH_PER_MPS = MPH_PER_MPS
+Hud.SHIFT_LIGHT_ON_RPM = SHIFT_LIGHT_ON_RPM
+Hud.SHIFT_LIGHT_FLASH_RPM = SHIFT_LIGHT_FLASH_RPM
+Hud.SHIFT_LIGHT_BLINK_PERIOD = SHIFT_LIGHT_BLINK_PERIOD
+Hud.SHIFT_LIGHT_BLINK_ON = SHIFT_LIGHT_BLINK_ON
 
 -- Reverse is "R" when the car has a reverse index.
 function Hud.index_text(gear, reverse)
@@ -86,6 +97,70 @@ function Hud.gear_text(telemetry)
         return "--"
     end
     return Hud.index_text(telemetry.gear, telemetry.reverse)
+end
+
+-- ---------------------------------------------------------------------------
+-- Compact-card shift light (restored from 1.3.0)
+-- ---------------------------------------------------------------------------
+local function redline_within(telemetry, margin_rpm)
+    if type(telemetry) ~= "table" or telemetry.readable ~= true then
+        return false
+    end
+    local rpm = tonumber(telemetry.rpm)
+    local redline = tonumber(telemetry.redline)
+    if not rpm or not redline or redline <= 0 or rpm <= 0 then
+        return false
+    end
+    if rpm ~= rpm or redline ~= redline then
+        return false
+    end
+    return rpm >= redline - margin_rpm
+end
+
+-- True when the selected gear is already the highest allowed gear (there is no
+-- gear to shift up into, so the shift light stays steady instead of flashing).
+function Hud.in_top_gear(telemetry)
+    if type(telemetry) ~= "table" then
+        return false
+    end
+    local gear = tonumber(telemetry.gear)
+    local max = tonumber(telemetry.max)
+    if not gear or not max or max < 0 then
+        return false
+    end
+    return gear >= max
+end
+
+-- Absolute RPM margins work better than a percentage for high-revving cars:
+-- the indicator comes on 500 rpm before redline and flashes right at redline
+-- (100 rpm before, about 1% on most cars). Both values come from the gearbox
+-- update (rpm / redline in telemetry).
+function Hud.near_redline(telemetry)
+    return redline_within(telemetry, SHIFT_LIGHT_ON_RPM)
+end
+
+function Hud.redline_flash(telemetry)
+    if Hud.in_top_gear(telemetry) then
+        return false
+    end
+    return redline_within(telemetry, SHIFT_LIGHT_FLASH_RPM)
+end
+
+-- Blink phase for the shift light: before the flash margin it is steadily on;
+-- right at redline it toggles every 0.2 s (2.5 Hz). Without a clock value the
+-- light is treated as on (steady warning).
+function Hud.shift_light_on(telemetry, clock)
+    if not Hud.near_redline(telemetry) then
+        return false
+    end
+    if not Hud.redline_flash(telemetry) then
+        return true
+    end
+    if type(clock) ~= "number" or clock ~= clock then
+        return true
+    end
+    local phase = clock % SHIFT_LIGHT_BLINK_PERIOD
+    return phase < SHIFT_LIGHT_BLINK_ON
 end
 
 -- HUD style: "full" (round gauge), "indicator" (the compact gear card) or
@@ -440,18 +515,20 @@ local function measure(ui, text, font)
     if text == cached_measure_text and font == cached_measure_font then
         return cached_measure_w, cached_measure_h
     end
-    local width, height = #text * 10, 18
     if ui and type(ui.measure_text) == "function" then
         local ok, w, h = pcall(ui.measure_text, text, font)
         if ok and type(w) == "number" and type(h) == "number" and w > 0 and h > 0 then
-            width, height = w, h
+            cached_measure_text = text
+            cached_measure_font = font
+            cached_measure_w = w
+            cached_measure_h = h
+            return w, h
         end
     end
-    cached_measure_text = text
-    cached_measure_font = font
-    cached_measure_w = width
-    cached_measure_h = height
-    return width, height
+    -- Font not built yet (measure_text returns 0,0 on the first frame) or no
+    -- measure_text: use the estimate for this frame only and never cache it,
+    -- so the card re-measures as soon as the real metrics are available.
+    return #text * 10, 18
 end
 
 -- ---------------------------------------------------------------------------
@@ -948,7 +1025,8 @@ function Hud.draw_cluster(ui, telemetry, settings, viewport_w, viewport_h, clock
             COL_LABEL[1], COL_LABEL[2], COL_LABEL[3], 1.0, label_font)
     end
 
-    -- Centre gear disc and ring (muted coral when a downshift was refused).
+    -- Centre gear disc and ring (muted coral when a shift was refused, i.e.
+    -- an upshift at the top allowed gear).
     local refused = t.refused == true
     local manual = t.manual == true
     local gear_cr, gear_cg, gear_cb
@@ -1102,6 +1180,8 @@ function Hud.draw(ui, telemetry, settings, viewport_w, viewport_h, clock)
     local corner = settings and settings.hud_corner or "br"
     local x, y = Hud.panel_rect(corner, viewport_w, viewport_h)
     local refused = telemetry.refused == true
+    local near_redline = Hud.near_redline(telemetry)
+    local light_on = Hud.shift_light_on(telemetry, clock)
     local text = Hud.gear_text(telemetry)
 
     -- Soft deep-purple shadow, dark purple glass card, muted pink-lilac border.
@@ -1113,16 +1193,23 @@ function Hud.draw(ui, telemetry, settings, viewport_w, viewport_h, clock)
         ui.draw_rect_outline(x, y, PANEL_W, PANEL_H, 0.82, 0.66, 0.82, 0.22, RADIUS, 1.2)
     end
 
-    -- Steady pink-lilac accent (no shift light; the full gauge's tachometer
-    -- shows the revs). Turns muted red on a refused downshift.
+    -- The pink-lilac accent doubles as the shift indicator light (1.3.0
+    -- behavior): dim by default, steady normal pink from 500 rpm before
+    -- redline, flashing normal pink 0.2 s on / 0.2 s off right at redline,
+    -- steady in the top gear. The border and gear number never blink. A
+    -- refused shift (upshift at the top allowed gear) turns the accent muted
+    -- red.
     local ax = x + (PANEL_W - ACCENT_W) / 2
     local ay = y + 13
     if refused then
         ui.draw_rect(ax, ay, ACCENT_W, ACCENT_H, ACCENT_REFUSED[1], ACCENT_REFUSED[2],
             ACCENT_REFUSED[3], ACCENT_REFUSED[4], 2)
-    else
+    elseif near_redline and light_on then
         ui.draw_rect(ax, ay, ACCENT_W, ACCENT_H, ACCENT_NORMAL[1], ACCENT_NORMAL[2],
             ACCENT_NORMAL[3], ACCENT_NORMAL[4], 2)
+    else
+        ui.draw_rect(ax, ay, ACCENT_W, ACCENT_H, ACCENT_DIM[1], ACCENT_DIM[2],
+            ACCENT_DIM[3], ACCENT_DIM[4], 2)
     end
 
     -- The gear number, large and centred, in a soft warm white.

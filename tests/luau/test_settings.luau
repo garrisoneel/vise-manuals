@@ -209,8 +209,13 @@ H.test("the native payload carries what the plugin acts on", function()
     H.eq(payload.manual, true)
     H.eq(payload.over_rev, 115)
     H.eq(payload.reverse, nil) -- reverse is gone; the game owns brake-to-reverse
-    H.eq(payload.pad_shift, nil) -- the plugin never sees the interface settings
-    H.eq(payload.input_debug, nil)
+    H.eq(payload.pad_shift, "b_x") -- the plugin masks B/X only for b_x
+    H.eq(payload.input_debug, nil) -- the plugin never sees the interface settings
+    local dpad = Settings.defaults()
+    dpad.pad_shift = "dpad"
+    H.eq(Settings.to_native(dpad, true).pad_shift, "dpad")
+    dpad.pad_shift = "none"
+    H.eq(Settings.to_native(dpad, true).pad_shift, "none")
     H.ok(math.abs(payload.roll_speed_mps - 0.5 * 0.44704) < 1e-9)
     H.ok(math.abs(payload.moving_speed_mps - 1.0 * 0.44704) < 1e-9)
     H.eq(payload.stall_idle_percent, nil)

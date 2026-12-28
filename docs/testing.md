@@ -13,7 +13,7 @@ cd tests/luau && luau run_all.luau
 # or: ./tools/check-luau.sh
 # Without the CLI, the suites can also be loaded through VISE's
 # `vise-offline-demo.exe --watch <dir>` (copies of the suites under lib/,
-# requiring the pure modules by name); current result: 62 passed, 0 failed.
+# requiring the pure modules by name); current result: 64 passed, 0 failed.
 ```
 
 ```powershell
@@ -81,7 +81,9 @@ VISE_MANUALS_LOG=1
 
 `VISE_MANUALS_DRY_RUN=1` is read by the native plugin before the script loads
 and suppresses all gearbox writes. `VISE_MANUALS_LOG=1` enables the once-a-second
-summary line. `VISE_MANUALS_START_MANUAL=1` is a native-only default; the Luau
+summary line on every path — manual in a car, automatic (full gauge or not) and
+on foot — so the dry-run flow prints it in automatic too (`car=yes … mode=auto
+writes=0`; `gear=-1 engaged=-1` when no snapshot is read). `VISE_MANUALS_START_MANUAL=1` is a native-only default; the Luau
 script sends its saved settings on load and can override it, so use the in-game
 menu for `Start in manual`.
 
@@ -134,9 +136,17 @@ Checks, in order of importance:
    card hides in auto and on foot and shows only the gear number in manual.
    In automatic the plugin's read-only snapshot/log may still resolve the exact
    link for the gauge, but `writes=` and shifting stay stock (no clamp).
-7. **Changing cars resets the gear.** While in manual, exit and enter another
-   car (even one moving in 3rd): the new car starts in 1st / its lowest allowed
-   forward gear.
+7. **Changing cars resets the gear; switching from automatic keeps the gear.**
+   While in manual, exit and enter another car (even one moving in 3rd): the new
+   car starts in 1st / its lowest allowed forward gear. The same holds for
+   getting back into the *same* car after leaving it on foot in manual — park in
+   5th, get out, get back in: it starts in 1st, not 5th. By contrast, driving in
+   automatic in 5th/6th and pressing B+X or M enters manual in that same gear
+   (reverse becomes 1st); switching to manual on foot and then entering a car
+   starts that car in 1st. **Re-identify car** (F4 → VISE Manuals) in manual or
+   in automatic logs `exact gearbox cleared (re-identify car)` followed by a
+   fresh `exact gearbox 0x...` line, keeps the current gear and leaves
+   `identified` true (the input-debug strip is not red).
 8. **Near-stop rolls to 1st while braking; LT reverse is stock.** Drive in
    2nd–6th above the re-arm speed (default 1.0 mph), then brake to a crawl:
    once the car is at/below the roll speed (default 0.5 mph) while LT is past
@@ -175,10 +185,14 @@ Checks, in order of importance:
 13. **Electric/no-gear vehicles** are left alone (`gears` in telemetry, and no
     writes in the log).
 14. **On foot nothing changes**, and no shift taps are taken while walking.
-15. **B/X and menus.** While driving manual, B/X taps shift and do not trigger
-    the game's own car actions. Open pause, map, phone and the VISE menu: B/X
-    work in those menus and release back to the game; closing the menu does not
-    cause a shift. The gear card hides while any of those menus/calls is open.
+15. **B/X and menus.** While driving manual with `pad_shift = b_x` (the
+    default), B/X taps shift and do not trigger the game's own car actions. Open
+    pause, map, phone and the VISE menu: B/X work in those menus and release
+    back to the game; closing the menu does not cause a shift. The gear card
+    hides while any of those menus/calls is open. With `pad_shift = dpad` or
+    `none` (menu **Pad shift: ...**), B/X stay with the game even in manual
+    (`masked` is false in the debug strip) and the B+X mode combo still toggles
+    manual/automatic; the change applies at once.
 16. **Shop and list menus.** Drive manual into a Pay 'n' Spray / auto shop / mod
     shop and open its menu: the HUD hides, B/X navigate the shop normally (no
     button capture, no gear shifts, no shift on close), and once the shop menu
@@ -204,10 +218,10 @@ Checks, in order of importance:
       **MANUAL** (lit sand) or **AUTO** (dim) appears in exactly one place, left
       of the gear disc; `MPH` on the right. There is no shift light / pink pill.
     - Digital MPH sits inside the lower dial in three fixed digit slots: at
-      0 mph two dim zeros and a bright 0; at 1–9 mph one dim zero and two bright
-      digits; at 10–99 one dim zero and two bright; at 100+ all bright. Digits
-      stay in the same columns the whole time (no horizontal shifting, no
-      ghosted zero behind the tens digit).
+      0 mph two dim zeros and a bright 0; at 1–9 mph two dim zeros and one
+      bright digit; at 10–99 mph one dim zero and two bright digits; at 100+
+      all bright. Digits stay in the same columns the whole time (no horizontal
+      shifting, no ghosted zero behind the tens digit).
     - **FUEL** and **ENGINE** appear in separate semitransparent rounded chips
       under the dial with dark pill backgrounds, never overlapping and never
       changing width; the percentages are right-aligned and update about 4
@@ -215,8 +229,9 @@ Checks, in order of importance:
       the outer bar is engine condition (sage healthy, sand worn, coral low);
       damage a car to see engine % drop. `--` appears if a sensor is
       unavailable.
-    - A refused downshift turns the centre ring/coral briefly; revving to the
-      redline changes no accent/pill because the shift light is gone.
+    - A refused upshift at the top allowed gear turns the centre gear ring
+      coral briefly; revving to the redline changes no accent/pill because the
+      shift light is gone.
     - Gauge hides on foot, behind pause/map/phone/call/direct phone screens,
       VISE menu, shop menus and the service-station REFUEL / REPAIR / BACK list,
       with a gun out, and in automatic when LB or any D-pad direction is held
@@ -226,8 +241,13 @@ Checks, in order of importance:
 19. **HUD and D-pad/LB prompts (compact indicator).** With `hud_style =
     indicator`, manual in a car shows only the gear number in the
     deep-purple/pink glass card; auto, on foot, one-gear cars and gun-out hide
-    it. The pink accent is steady (no shift light) and the accent, border and
-    gear number turn soft coral-red when a downshift is refused. Hold LB or
+    it. The pink accent is the shift indicator light: dim below the redline
+    margin, steady from 500 rpm before the redline, flashing 0.2 s on / 0.2 s
+    off within 100 rpm of the redline, and steady in the top gear; the accent,
+    border and gear number turn soft coral-red when a shift is refused (an
+    upshift at the top allowed gear). The border and gear number never blink,
+    and the first gear number shown is centred from its first
+    frame. Hold LB or
     **any D-pad direction** in the car: a quick tap under 0.5 s should leave
     the card and B/X alone (D-pad shift taps still shift). Hold past 0.5 s: the
     card hides and B/X are released to the game (for example a mission option

@@ -1,13 +1,89 @@
 # Changelog
 
-## 2.0.0 (feature branch)
+## 2.0.0 — 2026-12-28
+
+### Fixes since the 2.0 branch
+
+- **Compact gear indicator: 1.3.0 shift light restored.** The 2.0 HUD rewrite
+  flattened the compact card's pink accent to a constant color. The accent is
+  the shift indicator light again: dim by default, steady normal pink from
+  500 rpm before redline, flashing 0.2 s on / 0.2 s off (2.5 Hz) within
+  100 rpm of redline, steady in the top gear; the border and gear number never
+  blink, and a refused shift still turns the card muted red. `Hud.near_redline`,
+  `Hud.redline_flash`, `Hud.shift_light_on`, `Hud.in_top_gear` and the
+  `SHIFT_LIGHT_*` constants are back with the 1.3.0 tests. The full gauge is
+  unchanged (tachometer + redline band, no pill).
+- **Automatic → manual in a moving car adopts the current gear.** The freshly
+  linked gearbox was treated as a "new car" on the first manual tick, so
+  switching to manual while driving forced 1st. Manual entry now adopts the
+  gear in the box (lowest forward when in reverse); only a car change while
+  already in manual forces the lowest forward gear, and switching to manual on
+  foot clears the adopt flag so the next car still starts in 1st. This also
+  fixes the "leave a car and get back in" bug: leaving in manual used to keep
+  the old car's gearbox pointer as the remembered car, so re-entering the same
+  car skipped the new-car rule and re-adopted the gear it was left in (e.g.
+  5th). Leaving the car now clears the remembered car (`last_car_exact = 0` on
+  foot), so re-entering the same car counts as a new car and starts in its
+  lowest forward gear.
+- **Re-identify car actually re-identifies the car.** `forget_car` now clears
+  the exact vehicle → gearbox link (vehicle handles, `exact_gearbox`, published
+  snapshot id) as well as the candidate/finder, so the pointer chain runs
+  again; the minimal automatic path (indicator/off) does one lookup on its next
+  heartbeat. The selection is cleared and the current gear is adopted, not 1st.
+- **Compact gear card no longer caches a bogus first-frame measurement.**
+  `measure()` kept the `#text * 10, 18` estimate when `measure_text` returned
+  0,0 on the first frame (fonts are built after the HUD callback), leaving the
+  number off-centre until the gear text changed; the estimate is now used for
+  that frame only and never cached.
+- **Refused-shift cleanup.** `ShiftOutcome::RefusedLimit` was unreachable (a
+  downshift above the lowest forward gear always lands inside the allowed
+  range and is always accepted), so it is removed; the only refusal is
+  `RefusedTop` (`reason: "top"`, an upshift at the top allowed gear). Docs, HUD
+  comments and the HUD test name now say refused shift/upshift instead of
+  "refused downshift".
+- **`pad_shift = dpad` / `none` leave B/X to the game.** The plugin only masks
+  B/X from the game when the pad mapping is `b_x` (new `pad_shift` field in the
+  settings payload and `pad_shift_bx` flag, default true for older scripts);
+  previously B/X were masked in every mapping. The B+X mode combo now works in
+  every mapping, including `none` (the early return before the combo check is
+  gone). Changing the mapping in the menu sends settings immediately.
+- **`VISE_MANUALS_LOG=1` summary prints on every path.** The once-a-second
+  `car=… gear=… mode=… writes=…` line sat at the end of the manual in-vehicle
+  tick only, so automatic, full-gauge automatic and on-foot ticks never printed
+  it (the dry-run flow never switches to manual).
+- **Native plugin reports version 2.0.0** to VISE (was 0.1.2 since 1.0.0);
+  `native/CMakeLists.txt` project version is 2.0.0 too.
+- **Pause HUD: pause is detected on every pause path, every tick.** The
+  undocumented `MISC::_GET_PAUSE_STATE_FLAGS` native alone missed some pause
+  paths (and was only polled at 10 Hz in automatic full-gauge, with no
+  telemetry flush on a `ui_blocked` change), so the gauge could stay on screen
+  for a moment or through a pause on some setups. `game_paused_now()` now
+  combines that native with the game's out-of-play flags (front end, user/menu/
+  system/extra pause, modal/alert) and the `PauseMenu` / `QuickSelect` HUD
+  screens checked with the game's own visibility rule; it runs every tick in
+  the manual and automatic full-gauge paths, telemetry flushes at once on a
+  `ui_blocked` change, and the script's pause-only query runs every tick while
+  the HUD is watched (phone/weapon queries remain 10 Hz in automatic).
+- **Phone/input gate hardening and diagnostics.** The keyboard `M` mode toggle
+  now stays live while the script's input gate is closed (phone, pause,
+  prompt), so a manual request made during the phone-closing tail is applied
+  as soon as the gate clears instead of being silently dropped. Telemetry now
+  carries `phone_active` (VISE phone flag) and `phone_screen` (native
+  cellphone/camera screen) so a stuck phone gate can be told apart.
+- **Docs:** README release install command uses `--install <runner>` (not
+  `<runner>\bin`); Luau suites are 65 tests; minor-tick wording and MPH dimming
+  text corrected; `pad_shift` added to the payload/settings tables; pause
+  detection and the new telemetry fields documented.
+
+### 2.0 feature work
 
 - **Full round HUD gauge (`hud_style = "full"`, new default).** A VISE-native
   Luau drawing in `hud.luau` (`Hud.draw_cluster`) with the round dial look of
   Villain-GH/victory-mods' speedometer reference: open arc ring with a redline
   band derived from the live redline, numbered thousand-RPM ticks with minor
   ticks, a thin needle, a centre gear disc (muted sage green, soft coral when a
-  downshift is refused), one **MANUAL** (lit sand) / **AUTO** (dim) mode label
+  shift is refused, i.e. an upshift at the top allowed gear), one **MANUAL**
+  (lit sand) / **AUTO** (dim) mode label
   at a fixed slot left of the gear, **MPH** on the right, a large digital
   three-digit MPH readout in fixed digit slots with dimmed leading zeros
   superimposed on the dial, and curved **FUEL** and **ENGINE** condition bars
@@ -16,11 +92,12 @@
   overlap or move the chips). The gauge is anchored to `hud_corner`, scales
   with viewport height, and is visible in any vehicle (manual or automatic,
   including one-gear cars). Unknown fuel/engine values show `--`.
-- **Shift light removed.** The 1.3.0 near-redline accent behavior and the full
-  gauge's pink shift pill are gone; the tachometer's needle and redline band
-  show the revs directly. The compact indicator card keeps a steady muted
-  pink-lilac accent (no flashing/dimming) and still turns coral-red on a
-  refused downshift; the input-debug sixth line is now `RPM x / y (zz%)`.
+- **Full-gauge shift pill removed.** The full gauge's pink shift pill is gone;
+  the tachometer's needle and redline band show the revs directly. (The compact
+  indicator card's 1.3.0 near-redline shift light was also dropped on the 2.0
+  branch and was restored before release — see "Fixes since the 2.0 branch"
+  above; the card still turns coral-red on a refused shift, an upshift at the
+  top allowed gear.) The input-debug sixth line is now `RPM x / y (zz%)`.
 - **HUD feedback fixes and performance work.** Fixed the first-frame
   `measure_text` zero-cache bug (fonts are built after the HUD callback, so
   zero widths were cached forever and wider cache clears caused measure bursts),
@@ -31,12 +108,13 @@
   in the Lua-level benchmark; line calls about 195 → 117) by trimming arc/bar
   segments and removing the shift pill. Full-gauge telemetry now emits at
   ~30 Hz in a vehicle instead of every tick, fuel/engine health stays 4 Hz, and
-  automatic full-gauge link/UI checks are throttled (4 Hz link, 10 Hz UI
-  screens; the script's automatic-mode phone/weapon/pause native queries are
-  10 Hz) while manual mode and indicator/off keep the existing paths.
+  automatic full-gauge link/UI checks are throttled (4 Hz link, 10 Hz HUD
+  screen checks, pause every tick; the script's automatic-mode phone/weapon
+  native queries are 10 Hz, pause and prompt latch every tick) while manual
+  mode and indicator/off keep the existing paths.
 - **HUD style setting replaces the `hud` toggle.** `hud_style` is `full`,
-  `indicator` (the compact gear card, manual-only, steady accent without the
-  shift light) or `off`; the VISE menu action **HUD: ...** cycles
+  `indicator` (the compact gear card, manual-only, with the 1.3.0 shift-light
+  accent) or `off`; the VISE menu action **HUD: ...** cycles
   `Full gauge -> Gear indicator -> Off`.
   Saved settings from version < 3 migrate: old `hud: false` becomes
   `"off"`; `hud: true`/missing follows the new `"full"` default. `hud_corner`
@@ -53,17 +131,19 @@
   the tachometer, redline and engaged gear are live) and still returns the
   original update untouched — no clamping, no writes, traffic never read. The
   auto tick runs the same UI gate there (pause, phone screens, weapon out,
-  shop/list menus, VISE menu), throttled to 10 Hz for the heavier screen/pause
-  reads (cheap flags still every tick); the script runs the prompt latch every
-  tick and throttles its automatic-mode phone/weapon/pause native queries to
-  10 Hz. Full-gauge telemetry emits at ~30 Hz in a vehicle (10 Hz on foot) so
-  needle and MPH stay smooth without a 60 Hz event stream. Indicator/off keep
-  the 1.2/1.3 minimal pass-through path, and disabled/faulted/temporary-auto
-  detours still read nothing.
-- **Tests/docs.** Luau pure suites grew to 62 tests (HUD style/migration, full
+  shop/list menus, VISE menu), with the pause test every tick and the heavier
+  screen/list reads throttled to 10 Hz (cheap flags still every tick); the
+  script runs the pause query and prompt latch every tick and throttles its
+  automatic-mode phone/weapon native queries to 10 Hz. Full-gauge telemetry
+  emits at ~30 Hz in a vehicle (10 Hz on foot) so needle and MPH stay smooth
+  without a 60 Hz event stream. Indicator/off keep the 1.2/1.3 minimal
+  pass-through path, and disabled/faulted/temporary-auto detours still read
+  nothing.
+- **Tests/docs.** Luau pure suites are 65 tests (HUD style/migration, full
   gauge data helpers, layout, fixed MPH digit slots, chip layout/backgrounds,
-  single mode-label slot, font-readiness/caching and draw-call bounds); native
-  host checks remain 411 passed, 0 failed. README, PROTOCOL, SPEC,
+  single mode-label slot, font-readiness/caching, draw-call bounds, compact-card
+  shift light, pad mapping and payload); native host checks remain 411 passed,
+  0 failed. README, PROTOCOL, SPEC,
   docs/current-state, docs/how-it-works, docs/testing updated; credits note the
   visual inspiration from Villain-GH/victory-mods (independent implementation,
   no code copied).

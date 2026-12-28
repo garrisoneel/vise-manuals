@@ -87,6 +87,14 @@ H.test("pad shifting off leaves the pad alone", function()
     H.eq(#c:update(0.4, { pad_up_just = true }), 0)
 end)
 
+H.test("pad shifting off still switches mode with B and X", function()
+    local c = Controls.new({ pad_shift = "none" })
+    c:update(0.0, { b_just = true, b_down = true })
+    H.eq(kinds(c:update(0.05, { b_down = true, x_just = true, x_down = true })), "mode")
+    H.eq(#c:update(0.10, { x_down = true }), 0) -- B released, was consumed by the combo
+    H.eq(#c:update(0.15, {}), 0)               -- X released, was consumed by the combo
+end)
+
 H.test("keyboard always works, whatever the pad mapping", function()
     local c = Controls.new({ pad_shift = "none" })
     H.eq(kinds(c:update(0.0, { key_up_just = true })), "shift+")

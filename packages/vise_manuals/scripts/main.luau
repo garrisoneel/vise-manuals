@@ -150,6 +150,7 @@ local function bind_menu()
             controls.pad_shift = settings.pad_shift
             page:set_label("pad_shift", "Pad shift: " .. Settings.pad_shift_label(settings.pad_shift))
             save_settings()
+            send_settings() -- apply B/X masking (b_x only) at once
         end)
 
     local function tuning_labels()
@@ -276,8 +277,11 @@ end
 local function read_input(pad, raw, ui_open)
     local input = vise.input
     if ui_open then
-        -- A menu owns B/X now. Pass them through to the game and do not turn
-        -- the same press into a shift when the menu closes.
+        -- A menu/phone/prompt owns B/X and the shift keys now. Pass them
+        -- through to the game and do not turn the same press into a shift when
+        -- the gate closes. The keyboard M mode toggle has no game binding in a
+        -- menu, so it stays live: manual can always be requested during a
+        -- phone/pause tail and the plugin arms it once the gate clears.
         return {
             b_down = false,
             b_just = false,
@@ -287,7 +291,7 @@ local function read_input(pad, raw, ui_open)
             pad_down_just = false,
             key_up_just = false,
             key_down_just = false,
-            key_mode_just = false,
+            key_mode_just = key_just(input, "M"),
         }
     end
     return {
@@ -452,8 +456,11 @@ vise.on_tick(function(dt)
         emit(INPUT_EVENT, { weapon_out = weapon_out, manual = manual })
     end
 
-    local check_pause = (poll_ui and watch_hud) or input_debug.ui_open
-        or not have_telemetry
+    -- The pause query is a single cheap native and the HUD must hide the
+    -- moment the pause menu opens, so it runs every tick while the HUD is
+    -- watched (also in automatic with the full gauge); only the phone/weapon
+    -- native queries stay on the 10 Hz automatic poll above.
+    local check_pause = watch_hud or input_debug.ui_open or not have_telemetry
     local ui_open = game_ui_open(phone_active, weapon_out, prompt_blocks, check_pause)
     if throttle_ui and poll_ui then
         full_ui_due = false

@@ -11,7 +11,7 @@ and HUD are harmless, and shifts go nowhere.
 
 ## Luau → native
 
-### `vise:manuals.input` — pad throttle (every tick while a pad is connected)
+### `vise:manuals.input` — pad throttle (in a vehicle; changes + 10 Hz keepalive)
 
 ```json
 {"throttle": 0.42, "brake": 0.0, "manual": true}
@@ -56,7 +56,9 @@ auto-downshift.
 - `ui_open` is sent on change when the script's `game_ui_open()` changes (phone
   open/call active, weapon out, the LB/D-pad prompt latched, or
   `MISC::_GET_PAUSE_STATE_FLAGS` true). While true, the script ignores shift
-  actions and resets raw B/X edges; the native side includes it in the shared
+  actions and resets raw B/X edges; the keyboard `M` mode toggle stays live, so
+  a manual request made during the gate (or its closing tail) is applied as
+  soon as the gate clears. The native side includes `ui_open` in the shared
   `ui_blocked` gate (releasing B/X back to the game, hiding the HUD). The LB or
   any-D-pad prompt latches after a 0.5 s hold and stays latched until released
   for 0.5 s; quick taps (including D-pad shift taps with `pad_shift = dpad`)
@@ -77,8 +79,12 @@ auto-downshift.
   It follows the exact same contract as `phone_active`: bypass clamping to stock
   automatic, release B/X (so X can reload), hide the HUD, and on lowering the
   weapon re-adopt the car's current gear before resuming manual.
-- `forget_car` clears the candidate/finder and selection so the current car can
-  be re-identified (menu action **Re-identify car**).
+- `forget_car` clears the candidate/finder, the selection and the exact
+  vehicle → gearbox link (vehicle handles, `exact_gearbox`, published snapshot
+  id), then re-runs the link lookup: on the next manual tick, or by a one-shot
+  lookup in the minimal automatic path, so **Re-identify car** works in every
+  HUD style and in automatic (`identified` becomes true again without changing
+  cars) and the current gear is adopted rather than 1st.
 - `manual` can also be carried on input events as a mode request.
 
 ### `vise:manuals.settings` — load, change, and 5 s heartbeat
@@ -87,7 +93,7 @@ auto-downshift.
 {"enabled": true, "manual": false, "over_rev": 115,
  "roll_speed_mps": 0.22352, "moving_speed_mps": 0.44704,
  "brake_threshold_percent": 75, "brake_throttle_percent": 25,
- "hud_style": "full"}
+ "hud_style": "full", "pad_shift": "b_x"}
 {"dry_run": true}
 {"manual": true}
 ```
@@ -103,6 +109,7 @@ auto-downshift.
 | `brake_threshold_percent` | number 0..100 | LT threshold for the near-stop roll (`/100`; 100 disables it) |
 | `brake_throttle_percent` | number 0..100 | Max RT while the near-stop roll can trigger (`/100`) |
 | `hud_style` | string | `"full"`, `"indicator"` or `"off"`. Only `"full"` sets the plugin's `hud_full` flag (live per-tick telemetry and full-gauge tick in automatic, read-only player-gearbox snapshot in automatic, 4 Hz fuel/engine health sampling). Missing key leaves the flag unchanged; the removed `hud` key is never read by the plugin |
+| `pad_shift` | string | `"b_x"`, `"dpad"` or `"none"`. Only `"b_x"` sets the plugin's `pad_shift_bx` flag (B/X masked from the game as the shift buttons); `"dpad"`/`"none"` leave B/X with the game (the B+X mode combo still works through the normal pad API). Missing key leaves the flag unchanged (default true) |
 
 The removed `stall_idle_percent` key is ignored if an older payload or saved
 settings file still carries it.
@@ -124,8 +131,10 @@ needle and MPH are smooth without a 60 Hz event stream; on foot the 10 Hz
 heartbeat is kept. In automatic with the full gauge on, the tick runs the
 player/in-vehicle/speed query and read-only snapshot every tick, the exact
 gearbox link check at 4 Hz (immediate on entering/leaving), fuel/engine health
-at 4 Hz, and the heavier UI screen/pause checks at 10 Hz (cheap `ui_open`,
-phone/weapon and VISE-menu flags still every tick). With the indicator, off, or
+at 4 Hz, the pause test every tick (so the gauge hides as soon as the pause menu
+opens, with an immediate telemetry flush on a `ui_blocked` change) and the
+heavier HUD screen/list-menu checks at 10 Hz (cheap `ui_open`, phone/weapon and
+VISE-menu flags still every tick). With the indicator, off, or
 on foot it uses the minimal pass-through heartbeat (low-rate in-vehicle query at
 heartbeat time, per-tick gearbox/screen/raw checks skipped).
 
@@ -140,6 +149,8 @@ heartbeat time, per-tick gearbox/screen/raw checks skipped).
   "dry_run": false,
   "ui_blocked": false,
   "weapon_out": false,
+  "phone_active": false,
+  "phone_screen": false,
   "single_gear": false,
   "masked": false,
   "gear": 3,
@@ -172,8 +183,10 @@ heartbeat time, per-tick gearbox/screen/raw checks skipped).
 | `valid` / `readable` | The last published snapshot passed the field checks / was readable |
 | `manual` | Native selector mode (true = manual, false = automatic) |
 | `enabled` / `dry_run` | Current switches |
-| `ui_blocked` | Pause/map/phone-or-call/direct phone screens/weapon-out/VISE menu/shop-menu/game list-menu gate: hides the HUD and releases B/X |
+| `ui_blocked` | Pause/out-of-play/map/phone-or-call/direct phone screens/weapon-out/VISE menu/shop-menu/game list-menu gate: hides the HUD and releases B/X. Pause is true when `MISC::_GET_PAUSE_STATE_FLAGS` is true **or** any game out-of-play flag (front end, user/menu/system/extra pause, modal/alert) is non-zero **or** the `PauseMenu`/`QuickSelect` HUD screens are visible |
 | `weapon_out` | Script reports a non-melee weapon out (`IS_PED_ARMED` flags 6): temporary stock automatic, like the phone |
+| `phone_active` | The VISE phone flag as received from the script (`vise.gameui.phone.is_open()` or a call active): part of temporary stock automatic. Shown so a stuck phone gate can be told apart from `phone_screen` |
+| `phone_screen` | The native `cellphone`/`cellphone_camera` HUD screen state (relaxed `state == 2 || 3` check): part of temporary stock automatic. In the minimal automatic path (indicator/off) it is not checked and stays false |
 | `single_gear` | True for a one-forward-gear car: no clamp, HUD hidden, B/X released, skip shifts; treated as automatic |
 | `masked` | True while the plugin is suppressing B/X; the script prefers raw B/X only then (normal pad API otherwise) |
 | `gear` | The driver's selected forward gear (−1 when automatic or none; never the reverse index) |
@@ -188,7 +201,7 @@ heartbeat time, per-tick gearbox/screen/raw checks skipped).
 | `brake` | Driver/pad LT sent from Luau, 0..1 (near-stop roll brake gate) |
 | `call_throttle` | `xmm1` throttle passed into the player's gearbox update (`CT`), 0..1 |
 | `throttle_known` | Whether a pad RT reading arrived recently (`kThrottleStaleTicks`) |
-| `refused` / `reason` | A refusal in the last 0.9 s: `top` or `limit` (the legacy `over_rev`, `reverse_speed` and `no_reverse` names are gone) |
+| `refused` / `reason` | A refusal in the last 0.9 s: `top` — an upshift requested while the selection is already at the top allowed gear (the only refusal; a downshift at the lowest forward gear is a no-op). The legacy `limit`, `over_rev`, `reverse_speed` and `no_reverse` names are gone |
 
 In automatic mode, while the phone is open / on a call / a weapon is out, or
 when the mod is disabled/faulted off, the detour bypasses all gearbox reads, so

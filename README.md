@@ -39,7 +39,7 @@ Only **your** car is touched. Traffic drives as normal.
 | **B tap** (pad) / **PageUp** | Shift up |
 | **X tap** (pad) / **PageDown** | Shift down |
 | **D-pad up / down** (when `pad_shift = dpad`) | Shift up / down |
-| **M** | Switch manual ⇄ automatic |
+| **M** | Switch manual ⇄ automatic (also works while the input gate is closed, e.g. in the phone/pause closing tail; it takes effect as soon as the gate clears) |
 | **LT** | Brake. At a complete stop in 1st, holding LT backs up (the game's reverse path) |
 | **RT** | Throttle. In reverse it drives backwards |
 
@@ -62,7 +62,11 @@ Only **your** car is touched. Traffic drives as normal.
 - Mission/script gear limits win: a gear the game does not allow right now is not
   held.
 - Changing cars while in manual resets the selection to the new car's lowest
-  forward gear (normally 1st).
+  forward gear (normally 1st) — and so does getting back into the same car
+  after leaving it on foot in manual, even if it was parked in 5th.
+- Switching from automatic to manual adopts the gear the car is in right now
+  (reverse becomes 1st); only a car change while already in manual resets to
+  1st.
 - **Phone/calls and having a gun out temporarily use automatic.** While the
   phone is open, a call is active, or a non-melee weapon is out (gunfight
   detector), the gearbox hook passes through to the stock automatic
@@ -80,14 +84,17 @@ Only **your** car is touched. Traffic drives as normal.
 - Automatic is a pure pass-through: the gearbox hook reads and writes nothing in
   auto, so stock shifting (and traffic) is untouched.
 
-While driving manual, B and X are masked from the game through VISE's xinput
-bridge so taps do not trigger the game's own car actions; the mod still reads
-them through the raw-state export, so the B+X mode combo works. In the pause
+While driving manual with `pad_shift = b_x` (the default), B and X are masked
+from the game through VISE's xinput bridge so taps do not trigger the game's
+own car actions; the mod still reads them through the raw-state export, so the
+B+X mode combo works. With `pad_shift = dpad` or `none`, B and X are left to the
+game (not masked); the B+X mode combo still switches manual/automatic through
+the normal pad. In the pause
 menu, phone (including phones opened directly into a text/app), map, VISE menus,
 shop menus (Pay 'n' Spray / auto shop / mod shop) and the game's list menus
 (service station REFUEL / REPAIR / BACK etc.), and once **LB** or **any D-pad
 direction** has been held for **0.5 s** (prompt/wheel options that use B/X),
-they are released and those presses do not shift; the
+the mask is released and those presses do not shift; the
 prompt stays active until released for **0.5 s**. Quick taps shorter than 0.5 s
 (including D-pad shift taps with `pad_shift = dpad`) leave B/X and the HUD
 alone. If you prefer the D-pad or keyboard, use the `pad_shift` setting below.
@@ -111,17 +118,22 @@ The HUD has three styles, cycled in the menu with **HUD: ...** (default
   native and engine condition from `VEHICLE::GET_VEHICLE_ENGINE_HEALTH`
   (normalized 0..1 in GTA VI); unknown values show `--`.
 - **Gear indicator** — the original compact GTA VI-inspired dark purple glass
-  card with a steady pink-lilac accent and only the selected gear number, shown
-  only while driving manual in a car.
+  card with only the selected gear number, shown only while driving manual in a
+  car. Its pink accent is the **shift indicator light** (1.3.0 behavior): dim
+  by default, steady from 500 rpm before the redline, flashing 0.2 s on /
+  0.2 s off (2.5 Hz) within 100 rpm of the redline, and steady in the top
+  gear. The border and gear number never blink.
 - **Off** — no HUD.
 
-There is no shift light: the tachometer's needle and redline band show the revs.
-A refused downshift turns the indicator card's border/accent/gear or the full
+The full gauge has no shift light: the tachometer's needle and redline band show
+the revs. A refused upshift (at the top allowed gear — the only shift the mod
+refuses) turns the indicator card's border/accent/gear or the full
 gauge's gear ring soft coral-red. The HUD hides on foot, with a weapon out, once
 **LB** or **any D-pad direction** has been held for **0.5 s** (whose on-screen
 button prompts/options sit in the same corner), staying hidden until **0.5 s
 after release** so it waits for the game's prompt/wheel rows to finish animating
-out, and whenever the pause menu, map, phone/call (including direct text/app
+out, and whenever the pause menu (any pause/out-of-play state, including the
+PauseMenu and QuickSelect screens), map, phone/call (including direct text/app
 phone screens), VISE menus, shop menus (Pay 'n' Spray / auto shop / mod shop) or
 the game's list menu (service station REFUEL / REPAIR / BACK etc.) are open —
 the same gate that releases B/X back to the game.
@@ -136,7 +148,7 @@ is a stored setting):
 | :--- | :--- | :--- |
 | `enabled` | on | Master switch for the gearbox hook's effect |
 | `start_manual` | off | Start in manual instead of automatic |
-| `pad_shift` | `b_x` | `b_x`, `dpad` or `none` |
+| `pad_shift` | `b_x` | `b_x` (B/X taps shift; B/X masked from the game), `dpad` (D-pad shifts; B/X stay with the game) or `none` (no pad shift; B/X stay with the game); the B+X mode combo works in all three |
 | `hud_style` | `full` | `full` (round tach/MPH/gear/MANUAL-AUTO/fuel/engine gauge), `indicator` (compact gear card, manual only) or `off`; menu action **HUD: ...** cycles all three |
 | `hud_corner` | `br` | `br`, `bl`, `tr`, `tl` (both HUD styles) |
 | `input_debug` | off | Top-left diagnostic strip for testing (off by default; toggle in the menu) |
@@ -164,7 +176,7 @@ Environment variables, for a first look before any config exists:
 
 | Variable | Effect |
 | :--- | :--- |
-| `VISE_MANUALS_LOG=1` | One line a second: the exact gearbox found, the held gear, the throttle |
+| `VISE_MANUALS_LOG=1` | One line a second in every mode (manual, automatic and on foot): the gearbox, selected/engaged/wanted gear, RPM, throttle, mode and write count |
 | `VISE_MANUALS_DRY_RUN=1` | Identify and log, never write to the gearbox (does not persist) |
 | `VISE_MANUALS_START_MANUAL=1` | Native-only initial mode; the Luau script sends its saved `start_manual` setting on load and can override it |
 
@@ -186,7 +198,7 @@ The release builder emits both from the same sources:
 
 ```powershell
 python tools\build-release --out dist            # both trees, plus zips
-python tools\build-release --out dist --install <runner>\bin   # asks vise-bundle.json
+python tools\build-release --out dist --install <runner>       # asks vise-bundle.json
 ```
 
 It reads `vise-bundle.json` `features` to pick the layout and never guesses from
@@ -219,14 +231,15 @@ cmake --build native/build-linux && ctest --test-dir native/build-linux --output
 
 ## Status
 
-- **Version 2.0.0 (feature branch, not yet released).** Adds the full HUD
+- **Version 2.0.0 (released 2026-12-28).** Adds the full HUD
   gauge (round analog tachometer, digital MPH, centre gear, single MANUAL/AUTO
   label, fuel level and engine condition) and the three-way `hud_style`
   setting (full gauge / compact gear indicator / off). The full gauge is live in
   automatic too via a read-only snapshot of the player's exact gearbox, fuel and
   engine health come from VISE's verified vehicle natives, and the compact
-  indicator keeps the pre-2.0 card behavior without the shift light (steady
-  accent, thin-bar UI gates). The 2.0 gauge has a single MANUAL/AUTO label,
+  indicator keeps the pre-2.0 card behavior including its 1.3.0 shift light
+  (dim → steady near redline → flashing at redline, steady in top gear) and
+  thin-bar UI gates. The 2.0 gauge has a single MANUAL/AUTO label,
   fixed MPH digit slots, non-overlapping semitransparent fuel/engine chips, a
   muted GTA VI-leaning palette and cached geometry/metrics for lower HUD cost.
   Builds on 1.3.0: one-gear automatic, shop-menu and game list-menu gates

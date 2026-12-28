@@ -105,6 +105,17 @@ When the player changes cars while in manual, the old selection is cleared and
 the new car starts from its lowest forward gear (normally 1st; mission/script
 gear caps still win), after a fresh snapshot from the new car's gearbox arrives.
 
+Switching automatic → manual is not a car change: the first manual in-vehicle
+tick adopts the gear that is in the box right now (`adopt_if_needed` /
+`manual_start_gear`; reverse becomes the lowest forward gear), even though the
+exact vehicle → gearbox link is only resolved on that tick (or was resolved
+read-only by the full gauge in automatic). Only a gearbox change while the
+selector is already in manual sets the force-first rule; switching to manual on
+foot clears it, so the next car entered still starts in its lowest forward gear.
+Leaving the car on foot also forgets the remembered car (`last_car_exact = 0`),
+so getting back into the same car in manual is a car change too and starts in
+its lowest forward gear, never the gear the box was left in (e.g. 5th).
+
 ### Phone / calls and weapon out: temporary automatic, resume in current gear
 
 The Luau script watches two independent temporary-auto conditions:
@@ -258,20 +269,24 @@ old `over_rev` setting is kept in the payload for compatibility and ignored.
 
 ## B/X masking and the UI gate
 
-While the player is in a vehicle, in manual mode, enabled, not faulted off, and
-no blocking UI is open, the plugin hides B and X (`0x2000` / `0x4000`) from the
-game by OR-ing them into VISE's XInput proxy suppress mask through
+While the player is in a vehicle, in manual mode, enabled, not faulted off, the
+pad mapping is `pad_shift = "b_x"` (the plugin's `pad_shift_bx` flag from the
+settings payload), and no blocking UI is open, the plugin hides B and X
+(`0x2000` / `0x4000`) from the game by OR-ing them into VISE's XInput proxy
+suppress mask through
 `xinput1_4.dll` exports (`vise_xinput_set_suppress_mask` /
 `vise_xinput_get_suppress_mask`), preserving every other bit already masked.
 When the condition is false it clears only the bits it added. The script reads
 B/X for shifting from the proxy's raw-state export
 (`vise_xinput_get_raw_state`), so masking them from the game does not hide them
-from the mod.
+from the mod. With `pad_shift = "dpad"` or `"none"` B and X are not masked:
+they stay with the game, the script reads them from the normal pad API, and the
+B+X mode combo still works in every mapping (short taps only shift with `b_x`).
 
 The same `ui_blocked` gate drives both input passthrough and HUD visibility:
 
 ```
-ui_blocked = paused(MISC::_GET_PAUSE_STATE_FLAGS)
+ui_blocked = paused(game_paused_now())
              || script ui_open (phone/call, weapon out, LB/D-pad prompt hold or pause/map state)
              || phone_active (VISE phone-home open or call active)
              || phone_screen_open (cellphone/cellphone_camera HUD screen active)
@@ -280,6 +295,25 @@ ui_blocked = paused(MISC::_GET_PAUSE_STATE_FLAGS)
              || shop_menu_open (active HUD screen ShopMenu)
              || list_menu_open (game vertical list menu, e.g. service station)
 ```
+
+`game_paused_now()` (both tick paths, every tick in a vehicle) is true when the
+undocumented pause-state native `MISC::_GET_PAUSE_STATE_FLAGS` returns true, or
+any of the game's own out-of-play flags (1.0.2.1, VISE RE reference 8.3) is
+non-zero — front end active `0x09848C01` (u8), user pause `0x0ABBE2E0` (u8),
+menu pause `0x0ABBE2E1` (u8), system pause `0x07446278` (u8), extra pause
+`0x07453ED0` (u32), modal/alert `[0x09E24DF8] + 0x14` (u32) — or the
+`PauseMenu` (`0x01C46AD2`) / `QuickSelect` (`0x2C790E9C`) HUD screens pass the
+game's own visibility rule (helper `0x052295A0`: state byte `+0x3A == 2`,
+reserved word `+0x38 == 0`, visibility `+0x34`: `(vis & 2) || !(vis & 1)`).
+All direct reads sit in one SEH guard and never call the game. The pause test
+runs every tick in the manual path and in the automatic full-gauge path (with
+an immediate telemetry flush when `ui_blocked` changes), so the HUD hides the
+moment any pause menu opens; the script also runs its pause-only native query
+every tick while the HUD is watched (only its phone/weapon queries stay at
+10 Hz in automatic full-gauge). The phone/shop/list checks keep the relaxed
+`state == 2 || 3` rule (closing animation included). `phone_active` and
+`phone_screen` are also reported in telemetry to tell a stuck VISE phone flag
+apart from a stuck phone-screen read.
 
 `shop_menu_open`, `phone_screen_open` and the other HUD screen checks are read
 from the game's HUD screen table on the script tick only while in a vehicle
@@ -353,6 +387,7 @@ prompt/wheel close animation before returning.
 | `brake_threshold_percent` | 75 | Minimum LT for the near-stop roll; plugin clamps 0..100 → 0..1 (100 = disabled) |
 | `brake_throttle_percent` | 25 | Max RT for the near-stop roll; plugin clamps 0..100 → 0..1 |
 | `hud_style` | `"full"` | `"full"` enables live full-gauge telemetry, the automatic full-gauge tick and 4 Hz fuel/engine-health sampling; `"indicator"`/`"off"` keep the minimal paths |
+| `pad_shift` | `"b_x"` | `"b_x"` masks B/X from the game and uses them as the shift buttons; `"dpad"`/`"none"` leave B/X with the game (the B+X mode combo still works through the pad) |
 
 The old `reverse` setting has been removed; a `reverse` key in old settings or
 payloads is ignored. There is no selectable R gear. The `stall_idle_percent`
@@ -365,7 +400,7 @@ near-stop tunables stored in user-facing units: `roll_speed_mph` (default 0.5,
 0.5..15.0), `moving_speed_mph` (default 1.0, 1.0..30.0, kept >= roll + 0.5),
 `brake_threshold_percent` (default 75, 0..100) and `brake_throttle_percent`
 (default 25, 0..100). `Settings.to_native` converts mph to m/s for the payload
-and sends `hud_style`; the VISE menu exposes each tunable as a cycling action
+and sends `hud_style` and `pad_shift`; the VISE menu exposes each tunable as a cycling action
 stepping through presets (`Near-stop roll`, `Re-arm above`, `Roll brake`,
 `Roll max throttle`) and **HUD: ...** cycles `Full gauge -> Gear indicator ->
 Off`. `over_rev` is still stored in `vise.storage` and sent to the plugin for
@@ -381,7 +416,8 @@ muted GTA VI-leaning palette (sage green, sand, soft coral, warm whites):
 - Round tachometer: open ring arc from 135° sweeping 270° clockwise; scale built
   from `telemetry.redline` (`Hud.rpm_scale`: one numbered step per 1000 rpm up
   to one thousand past the redline, every 2000 rpm numbered above 9000; redline
-  band from `red/1000` of the sweep to the end), minor ticks (5 per step),
+  band from `red/1000` of the sweep to the end), minor ticks (4 between each
+  numbered step, i.e. 5 sub-intervals per step),
   thousand-rpm labels (centred using one cached digit-slot width, so the first
   frame never draws from an unmeasured font), thin needle at `rpm / top`.
 - Centre gear disc: radius 0.2R ring and gear text in muted sage green, soft
@@ -392,7 +428,8 @@ muted GTA VI-leaning palette (sage green, sand, soft coral, warm whites):
   `MANUAL` in muted sand when `telemetry.manual` is true, `AUTO` dim otherwise;
   `MPH` occupies the mirrored slot on the right. Centring uses measured widths
   of the two static strings so the label stays in the same place in both modes.
-  There is no shift light (removed in 2.0; the tachometer shows the revs).
+  There is no shift light on the full gauge (its pink pill was removed in 2.0;
+  the tachometer's needle and redline band show the revs).
 - Digital MPH: `speed` (m/s) × 2.23693629, rounded to an integer
   (`Hud.speed_mph` / `Hud.speed_text`) and drawn in fixed tabular digit slots
   (three slots below 1000 mph, centred on the dial; four at 1000+). Each slot's
@@ -417,6 +454,20 @@ muted GTA VI-leaning palette (sage green, sand, soft coral, warm whites):
   static labels and no trig for the dial/track; ring/redline/bar segment counts
   are fixed at 28/6/12.
 
+### Compact gear indicator (HUD style `indicator`)
+
+The pre-2.0 GTA VI-inspired deep-purple glass card, shown only while driving
+manual in a car. Its pink accent is the shift indicator light (restored from
+1.3.0): dim (`ACCENT_DIM`) by default; steady normal pink (`ACCENT_NORMAL`)
+from 500 rpm before the redline (`Hud.near_redline`); flashing 0.2 s on /
+0.2 s off (2.5 Hz, period 0.4 s) within 100 rpm of the redline
+(`Hud.redline_flash` + `Hud.shift_light_on(telemetry, clock)` using the draw
+clock); steady in the top gear (`Hud.in_top_gear`: `gear >= max`). The border
+and gear number never blink. A refused upshift turns the accent, border and
+gear number muted red. The gear-number text measurement is cached only after
+`measure_text` returns a real size (the first-frame estimate is used for that
+frame only and never cached).
+
 Data sources in the native plugin (tick thread only): the tachometer/redline and
 automatic gear come from the existing gearbox snapshot (`rpm`, `redline`,
 `engaged`, `reverse`); speed from the existing `GET_ENTITY_SPEED` query; fuel
@@ -429,11 +480,11 @@ from `VEHICLE::_GET_VEHICLE_PETROL_CAPACITY_AND_LEVEL` (hash
 (`kFullTelemetryInterval = 0.033`) in a vehicle when `hud_style = "full"` and
 10 Hz otherwise. In automatic with the full gauge, the exact-link refresh is
 4 Hz (`kAutoLinkCheckInterval = 0.25`, immediate on entering/leaving), the
-heavier UI screen/pause reads are 10 Hz (`kAutoUiCheckInterval = 0.1`; cheap
-flags such as `ui_open`/phone/weapon/VISE menu still every tick), and the
-script's automatic-mode phone/weapon/pause native queries are 10 Hz while the
-pad prompt latch still polls every tick. Manual mode and the indicator/off
-styles keep the existing paths.
+heavier HUD screen/list-menu reads are 10 Hz (`kAutoUiCheckInterval = 0.1`;
+the pause test, cheap flags such as `ui_open`/phone/weapon/VISE menu still run
+every tick), and the script's automatic-mode phone/weapon native queries are
+10 Hz while the pause query and pad prompt latch run every tick. Manual mode and
+the indicator/off styles keep the existing paths.
 
 Visibility: the full gauge is visible for any `in_vehicle == true` telemetry
 (manual, automatic, one-gear cars) and hidden when `ui_blocked` is true, on

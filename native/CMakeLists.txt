@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(VISE_Manuals_native VERSION 0.1.0 LANGUAGES CXX)
+project(VISE_Manuals_native VERSION 2.0.0 LANGUAGES CXX) # keep in step with vise.mod.json
 
 # The plugin itself is Windows x64 (VISE hooks are Windows-only), but it compiles
 # on Linux too, which is what CI uses as a syntax and type check. The tests are

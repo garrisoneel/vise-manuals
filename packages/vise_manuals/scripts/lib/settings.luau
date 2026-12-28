@@ -180,6 +180,9 @@ function Settings.to_native(settings, manual)
         brake_threshold_percent = settings.brake_threshold_percent,
         brake_throttle_percent = settings.brake_throttle_percent,
         hud_style = settings.hud_style,
+        -- The plugin only masks B/X from the game when they are the shift
+        -- buttons ("b_x"); with "dpad" or "none" the game keeps B/X.
+        pad_shift = settings.pad_shift,
     }
 end
 

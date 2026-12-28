@@ -145,7 +145,7 @@ H.test("input debug survives missing telemetry", function()
     H.eq(lines[6], "RPM - / - (-)")
 end)
 
-H.test("the compact card accent is steady (no shift light) and red on refusal", function()
+H.test("compact card accent is the shift light: dim, steady, flashing, red on refusal", function()
     local accent = nil
     local border = nil
     local gear_colour = nil
@@ -174,20 +174,38 @@ H.test("the compact card accent is steady (no shift light) and red on refusal", 
         redline = 7000,
         max = 6,
     }
+    -- Below redline - 500 rpm: accent dim, border normal and steady.
+    Hud.draw(ui, telemetry, { hud = true }, 1920, 1080, 0.05)
+    H.ok(accent[1] < 0.5 and accent[4] < 0.5, "dim accent below the shift light")
+    H.ok(border[2] > 0.5, "normal muted border")
+
+    -- 500 rpm before redline: steady normal accent at any clock phase.
+    telemetry.rpm = 6500
     Hud.draw(ui, telemetry, { hud = true }, 1920, 1080, 0.05)
     local steady = { accent[1], accent[2], accent[3], accent[4] }
     H.ok(steady[1] > 0.8 and steady[2] < 0.7 and steady[4] > 0.9, "muted steady pink accent")
-    H.ok(border[2] > 0.5, "normal muted border")
-
-    -- Revving to the redline no longer changes the card at all.
-    telemetry.rpm = 7000
-    Hud.draw(ui, telemetry, { hud = true }, 1920, 1080, 0.05)
-    H.eq(accent[1], steady[1])
-    H.eq(accent[2], steady[2])
-    H.eq(accent[3], steady[3])
+    Hud.draw(ui, telemetry, { hud = true }, 1920, 1080, 0.25)
     H.eq(accent[4], steady[4])
-    H.eq(border[2], 0.66)
 
+    -- Right at redline (within 100 rpm): flashes 0.2 s on / 0.2 s off; border
+    -- and gear number never blink.
+    telemetry.rpm = 6950
+    Hud.draw(ui, telemetry, { hud = true }, 1920, 1080, 0.05)
+    H.eq(accent[4], steady[4]) -- flash on
+    H.eq(border[2], 0.66)
+    Hud.draw(ui, telemetry, { hud = true }, 1920, 1080, 0.25)
+    H.ok(accent[4] < 0.5, "dim accent between flashes")
+    H.eq(border[2], 0.66)
+    H.ok(gear_colour[1] > 0.8 and gear_colour[2] > 0.8, "gear number does not flash")
+    Hud.draw(ui, telemetry, { hud = true }, 1920, 1080, 0.45)
+    H.eq(accent[4], steady[4]) -- flash on again
+
+    -- Top gear: steady on instead of flashing.
+    telemetry.gear = 6
+    Hud.draw(ui, telemetry, { hud = true }, 1920, 1080, 0.25)
+    H.eq(accent[4], steady[4])
+
+    telemetry.gear = 3
     telemetry.refused = true
     Hud.draw(ui, telemetry, { hud = true }, 1920, 1080, 0.05)
     H.ok(accent[1] > 0.8 and accent[2] < 0.5, "refused accent turns muted red")
@@ -195,11 +213,79 @@ H.test("the compact card accent is steady (no shift light) and red on refusal", 
     H.ok(gear_colour[1] > 0.8 and gear_colour[2] < 0.5, "refused gear number turns muted red")
 end)
 
-H.test("shift indicator helpers are gone", function()
-    H.eq(Hud.near_redline, nil)
-    H.eq(Hud.redline_flash, nil)
-    H.eq(Hud.shift_light_on, nil)
-    H.eq(Hud.in_top_gear, nil)
+H.test("compact card does not cache a not-ready first-frame measurement", function()
+    local ready = false
+    local drawn = nil
+    local ui = {
+        draw_rect = function() end,
+        draw_rect_outline = function() end,
+        draw_text = function(x, y, text)
+            drawn = { x = x, y = y, text = text }
+        end,
+        measure_text = function(text)
+            if not ready then
+                return 0, 0
+            end
+            return #text * 30, 60
+        end,
+        load_font = function() return 1 end,
+    }
+    local telemetry = { in_vehicle = true, manual = true, gear = 8, reverse = 0 }
+    local settings_table = { hud = true, hud_corner = "br" }
+    -- First frame: fonts are still building, so draw with the estimate but do
+    -- not remember it.
+    Hud.draw(ui, telemetry, settings_table, 1920, 1080, 0.0)
+    H.ok(drawn ~= nil and drawn.text == "8", "first frame still paints the gear")
+    H.eq(drawn.x, 1792 + (Hud.PANEL_W - 10) / 2)
+
+    -- Next frame: the real metrics are used for the same gear text.
+    ready = true
+    Hud.draw(ui, telemetry, settings_table, 1920, 1080, 0.016)
+    H.eq(drawn.text, "8")
+    H.eq(drawn.x, 1792 + (Hud.PANEL_W - 30) / 2)
+    H.eq(drawn.y, 952 + 8 + (Hud.PANEL_H - 8 - 60) / 2)
+end)
+
+H.test("near redline triggers 500 rpm before the redline", function()
+    H.ok(Hud.near_redline({ readable = true, rpm = 6500, redline = 7000 }))
+    H.ok(Hud.near_redline({ readable = true, rpm = 7000, redline = 7000 }))
+    H.not_ok(Hud.near_redline({ readable = true, rpm = 6499, redline = 7000 }))
+    H.ok(Hud.near_redline({ readable = true, rpm = 8500, redline = 9000 }))
+    H.not_ok(Hud.near_redline({ readable = true, rpm = 8499, redline = 9000 }))
+    H.not_ok(Hud.near_redline({ readable = true, rpm = 6500, redline = 0 }))
+    H.not_ok(Hud.near_redline({ readable = false, rpm = 7000, redline = 7000 }))
+    H.not_ok(Hud.near_redline({ readable = true, rpm = 0 / 0, redline = 7000 }))
+    H.not_ok(Hud.near_redline(nil))
+end)
+
+H.test("shift light is steady 500 rpm before redline and flashes right at redline", function()
+    local steady = { readable = true, rpm = 6600, redline = 7000 }
+    H.ok(Hud.shift_light_on(steady, 0.0))
+    H.ok(Hud.shift_light_on(steady, 0.25))
+    H.ok(Hud.shift_light_on(steady, nil))
+
+    H.ok(Hud.redline_flash({ readable = true, rpm = 6900, redline = 7000 }))
+    H.not_ok(Hud.redline_flash(steady))
+    H.not_ok(Hud.redline_flash({ readable = true, rpm = 6899, redline = 7000 }))
+
+    -- Never flash in the top gear: stay steady on near the redline instead.
+    local top = { readable = true, rpm = 6950, redline = 7000, gear = 6, max = 6 }
+    H.ok(Hud.in_top_gear(top))
+    H.not_ok(Hud.redline_flash(top))
+    H.ok(Hud.shift_light_on(top, 0.0))
+    H.ok(Hud.shift_light_on(top, 0.25))
+    H.ok(Hud.near_redline(top))
+    H.not_ok(Hud.in_top_gear({ gear = 5, max = 6 }))
+    H.not_ok(Hud.in_top_gear({ gear = 3 }))
+
+    local flashing = { readable = true, rpm = 6950, redline = 7000 }
+    H.ok(Hud.shift_light_on(flashing, 0.0))
+    H.ok(Hud.shift_light_on(flashing, 0.19))
+    H.not_ok(Hud.shift_light_on(flashing, 0.2))
+    H.not_ok(Hud.shift_light_on(flashing, 0.39))
+    H.ok(Hud.shift_light_on(flashing, 0.4))
+    H.ok(Hud.shift_light_on(flashing, nil)) -- steady warning without a clock
+    H.not_ok(Hud.shift_light_on({ readable = true, rpm = 5000, redline = 7000 }, 0.0))
 end)
 
 -- ---------------------------------------------------------------------------
@@ -680,7 +766,7 @@ H.test("full gauge shows one AUTO label and the car's own gear while automatic",
     H.eq(record.lines, manual_record.lines)
 end)
 
-H.test("full gauge marks a refused downshift red and has no shift light", function()
+H.test("full gauge marks a refused shift red and has no shift light", function()
     local record = cluster_ui()
     local telemetry = {
         in_vehicle = true,

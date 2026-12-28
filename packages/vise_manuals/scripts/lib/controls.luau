@@ -72,9 +72,9 @@ function Controls:update(now, input)
         end
     end
 
-    if self.pad_shift == "none" then
-        return actions
-    end
+    -- B/X are tracked for the mode combo in every pad mapping: the combo is
+    -- not a shift. Short taps only shift with pad_shift == "b_x"; with "dpad"
+    -- or "none" B/X belong to the game and a tap does nothing here.
 
     if input.b_just then
         self.b_down = true
